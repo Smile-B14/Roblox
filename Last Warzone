@@ -1,0 +1,3846 @@
+-- LastWarzone.client.luau  |  Last Warzone | Smile B
+-- StarterPlayer > StarterPlayerScripts
+-- Requires a working GameClient, RunnerEngine, HUD and server in the same experience.
+-- RightShift toggles the panel. Weapon tuning is local; GameClient owns all server rewards/results.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local GameConfig = require(ReplicatedStorage:WaitForChild("Data"):WaitForChild("GameConfig"))
+local UpgradeMath = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("UpgradeMath"))
+
+local WEAPONS = GameConfig.WEAPONS
+local MAX_FR_LV = GameConfig.MAX_FIRE_RATE_LV or 50
+local MAX_DMG_LV = GameConfig.MAX_DAMAGE_LV or 50
+local UPGRADE_PCT = (GameConfig.UPGRADE_PERCENT or 5) / 100
+local SCALE = GameConfig.SCALE or 3
+
+-- RunnerEngine limits volleys to one per step and at least 30 ms apart.
+local MIN_INTERVAL = 0.03
+local MAX_RATE = 5 * math.ceil((1 + (GameConfig.INTERVAL_JITTER_PCT or 0.167)) / (5 * MIN_INTERVAL))
+local MAX_DAMAGE = 1e9
+local HIGH_DAMAGE = 1e6
+
+local function finite(v)
+	return type(v) == "number" and v == v and math.abs(v) < math.huge
+end
+
+-- Reuse captured runner and original weapon defaults across reloads.
+-- selene: allow(global_usage)
+local session = shared
+local reg = session.__SquadTunerV3
+if type(reg) ~= "table" or reg.weapons ~= WEAPONS then
+	reg = { weapons = WEAPONS, defaults = {}, refs = setmetatable({}, { __mode = "v" }), hooks = {} }
+	session.__SquadTunerV3 = reg
+elseif type(reg.cleanup) == "function" then
+	pcall(reg.cleanup)
+end
+
+-- Clean up any leftover UI/overlay instances from prior executions.
+for _, name in ipairs({ "StatTunerUI", "LastWarzoneUI", "LastWarzoneHackerOverlay" }) do
+	local old = PlayerGui:FindFirstChild(name)
+	if old then
+		old:Destroy()
+	end
+end
+if workspace.CurrentCamera then
+	local prevMarker = workspace.CurrentCamera:FindFirstChild("StatTunerTargetMarker")
+	if prevMarker then
+		prevMarker:Destroy()
+	end
+end
+
+local DEFAULTS = reg.defaults
+for i, w in ipairs(WEAPONS) do
+	if not DEFAULTS[i] then
+		DEFAULTS[i] = { fireRate = w.fireRate, damage = w.damage }
+	end
+end
+
+local connections = {}
+local alive = true
+local runner: any = nil
+local hud: any = nil
+local controller: { [string]: any } = { warnings = {} }
+
+local function trackConn(conn)
+	table.insert(connections, conn)
+	return conn
+end
+
+----------------------------------------------------------------------------
+-- CONFIG, CONSTANTS & THEME
+----------------------------------------------------------------------------
+local config = {
+	autoplay = true,
+	autoChest = true,
+	autoDeleteEnemies = true,
+	fpsBoost = true,
+	hackerView = true,
+	render3dOff = false,
+	autoMaxOnEnable = true,
+	autoBuyCore = false,
+	autoBuyExtra = false,
+	autoSoldier = false,
+	waitLobbyBuy = false,
+	antiAfk = false,
+	lookahead = 80,
+	targetLoot = true,
+	earlyGatePump = true,
+	showMarker = false,
+}
+
+local CONST = {
+	DEFAULT_FWD_SPEED = (GameConfig.MOVER_SPEED or 4) * SCALE,
+	DEFAULT_LAT_SPEED = 24,
+	DEFAULT_HALF_W = 1.5,
+	DEFAULT_HALF_Z = 1.0,
+	DEFAULT_GATE_HALF_W = 4.0,
+	SOLDIER_HIT_PAD = 0.55,
+	LANE_STEP = 0.5,
+	SAFE_CLEARANCE = 0.45,
+	LOBBY_WAIT_CAP = 4.0,
+	BUY_COOLDOWN = 0.45,
+	BUY_RETRY_BACKOFF = 3.5,
+	UI_REFRESH_INTERVAL = 0.08,
+	MAX_LOG_LINES = 28,
+}
+
+local THEME = {
+	bg = Color3.fromRGB(14, 16, 22),
+	bgAlt = Color3.fromRGB(20, 23, 31),
+	header = Color3.fromRGB(18, 21, 29),
+	card = Color3.fromRGB(25, 29, 39),
+	cardHover = Color3.fromRGB(34, 40, 54),
+	track = Color3.fromRGB(40, 46, 60),
+	border = Color3.fromRGB(52, 60, 78),
+	accent = Color3.fromRGB(16, 178, 255),
+	accentDark = Color3.fromRGB(12, 118, 200),
+	accentHover = Color3.fromRGB(54, 192, 255),
+	text = Color3.fromRGB(240, 244, 252),
+	subtext = Color3.fromRGB(146, 156, 178),
+	muted = Color3.fromRGB(100, 110, 132),
+	good = Color3.fromRGB(68, 222, 138),
+	warn = Color3.fromRGB(248, 188, 64),
+	bad = Color3.fromRGB(246, 92, 104),
+	loot = Color3.fromRGB(56, 224, 240),
+	gem = Color3.fromRGB(92, 242, 255),
+	boss = Color3.fromRGB(218, 102, 255),
+	combat = Color3.fromRGB(96, 156, 255),
+	white = Color3.fromRGB(255, 255, 255),
+}
+
+local BADGE_COLORS = {
+	OFF = THEME.muted,
+	WAIT = THEME.warn,
+	LOBBY = THEME.accent,
+	BUY = THEME.good,
+	GATE = THEME.good,
+	REDGATE = THEME.bad,
+	NEUTRAL = THEME.warn,
+	BREAK = THEME.warn,
+	DODGE = THEME.bad,
+	LOOT = THEME.loot,
+	BOSS = THEME.boss,
+	CLUSTER = THEME.combat,
+	CHEST = THEME.loot,
+	RETURN = THEME.warn,
+	RESULT = THEME.good,
+	SCAN = THEME.subtext,
+	ERROR = THEME.bad,
+	WIPE = THEME.bad,
+	ENDED = THEME.muted,
+	PAUSED = THEME.warn,
+}
+
+----------------------------------------------------------------------------
+-- MATH & PROFILE HELPERS
+----------------------------------------------------------------------------
+local function formatCompact(n)
+	n = tonumber(n) or 0
+	local a = math.abs(n)
+	if a >= 1e15 then
+		return string.format("%.2e", n)
+	elseif a >= 1e12 then
+		return string.format("%.2fT", n / 1e12)
+	elseif a >= 1e9 then
+		return string.format("%.2fB", n / 1e9)
+	elseif a >= 1e6 then
+		return string.format("%.2fM", n / 1e6)
+	elseif a >= 1e4 then
+		return string.format("%.1fK", n / 1e3)
+	elseif a >= 1e3 then
+		return string.format("%.2fK", n / 1e3)
+	elseif math.abs(n - math.floor(n + 0.5)) < 0.05 then
+		return tostring(math.floor(n + 0.5))
+	else
+		return string.format("%.1f", n)
+	end
+end
+
+local function effectiveRate(fr, lv)
+	return math.min(1 / MIN_INTERVAL, math.max(0.1, fr * UpgradeMath.GetFireRateMultiplier(lv)))
+end
+
+local function computeSoldierDps(fr, dmg, frLv, dmgLv)
+	return effectiveRate(fr, frLv) * dmg * UpgradeMath.GetDamageMultiplier(dmgLv)
+end
+
+local function getProfileLevels()
+	local p = (runner and type(runner.profile) == "table") and runner.profile or nil
+	return p and tonumber(p.fireRateLevel) or 0,
+		p and tonumber(p.damageLevel) or 0,
+		p and tonumber(p.revenueLevel) or 0,
+		p and tonumber(p.bonusSoldiers) or 0,
+		p and tonumber(p.coins) or nil
+end
+
+local function getBaseWeaponTier()
+	if runner and type(runner.GetCurrentWeaponTier) == "function" and type(runner.profile) == "table" then
+		local ok, t = pcall(runner.GetCurrentWeaponTier, runner)
+		if ok and finite(t) then
+			return math.clamp(math.floor(t), 1, #WEAPONS)
+		end
+	end
+	local fr, dm = getProfileLevels()
+	return UpgradeMath.GetWeaponTierFromUpgrades(fr, dm, runner and runner.bonusWeaponTier or 0)
+end
+
+local function shortStat(v, limit)
+	if v >= limit then
+		return "MAX"
+	end
+	if v >= 1e6 then
+		return string.format("%.3gM", v / 1e6)
+	end
+	if v >= 1e3 then
+		return string.format("%.3gK", v / 1e3)
+	end
+	return string.format("%g", v)
+end
+
+----------------------------------------------------------------------------
+-- UI FACTORIES
+----------------------------------------------------------------------------
+local function create(cls, props, parent)
+	local inst = Instance.new(cls)
+	if props then
+		for k, v in pairs(props) do
+			inst[k] = v
+		end
+	end
+	if parent then
+		inst.Parent = parent
+	end
+	return inst
+end
+
+local function round(parent, r)
+	return create("UICorner", { CornerRadius = UDim.new(0, r) }, parent)
+end
+
+local function stroke(parent, color, thickness, transparency)
+	return create("UIStroke", {
+		Color = color or THEME.border,
+		Thickness = thickness or 1,
+		Transparency = transparency or 0,
+	}, parent)
+end
+
+local function pad(parent, l, r, t, b)
+	return create("UIPadding", {
+		PaddingLeft = UDim.new(0, l or 0),
+		PaddingRight = UDim.new(0, r or l or 0),
+		PaddingTop = UDim.new(0, t or 0),
+		PaddingBottom = UDim.new(0, b or t or 0),
+	}, parent)
+end
+
+local function tween(inst, dur, props)
+	TweenService:Create(inst, TweenInfo.new(dur, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), props):Play()
+end
+
+local function bindHover(btn, normal, hover, skipFn)
+	btn.AutoButtonColor = false
+	trackConn(btn.MouseEnter:Connect(function()
+		if skipFn and skipFn() then
+			return
+		end
+		tween(btn, 0.12, { BackgroundColor3 = hover })
+	end))
+	trackConn(btn.MouseLeave:Connect(function()
+		if skipFn and skipFn() then
+			return
+		end
+		tween(btn, 0.12, { BackgroundColor3 = normal })
+	end))
+end
+
+local function clampPanelXY(p, x, y)
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local w = math.max(p.AbsoluteSize.X, 100)
+	local h = math.max(p.AbsoluteSize.Y, 44)
+	return math.clamp(x, 6, math.max(6, vp.X - w - 6)), math.clamp(y, 6, math.max(6, vp.Y - math.min(h, 44) - 6))
+end
+
+----------------------------------------------------------------------------
+-- BUILD UI (360 x 476 sleek dark-glass tabbed panel)
+----------------------------------------------------------------------------
+local PANEL_W, PANEL_H, HEADER_H, FOOTER_H = 360, 476, 44, 22
+
+local screenGui = create("ScreenGui", {
+	Name = "LastWarzoneUI",
+	ResetOnSpawn = false,
+	DisplayOrder = 100,
+	IgnoreGuiInset = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, PlayerGui)
+
+local panel = create("Frame", {
+	Name = "Panel",
+	Size = UDim2.fromOffset(PANEL_W, PANEL_H),
+	Position = UDim2.new(0, 14, 0.5, -math.floor(PANEL_H / 2)),
+	BackgroundColor3 = THEME.bg,
+	BorderSizePixel = 0,
+	Active = true,
+}, screenGui)
+round(panel, 12)
+stroke(panel, THEME.border, 1, 0.15)
+create("UIGradient", {
+	Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(220, 226, 240)),
+	Rotation = 90,
+}, panel)
+
+local header = create("Frame", {
+	Name = "Header",
+	Size = UDim2.new(1, 0, 0, HEADER_H),
+	BackgroundColor3 = THEME.header,
+	BorderSizePixel = 0,
+}, panel)
+round(header, 12)
+create("Frame", {
+	Size = UDim2.new(1, 0, 0, 12),
+	Position = UDim2.new(0, 0, 1, -12),
+	BackgroundColor3 = THEME.header,
+	BorderSizePixel = 0,
+}, header)
+create("Frame", {
+	Size = UDim2.new(1, 0, 0, 1),
+	Position = UDim2.new(0, 0, 1, -1),
+	BackgroundColor3 = THEME.border,
+	BackgroundTransparency = 0.35,
+	BorderSizePixel = 0,
+}, header)
+
+local titleDot = create("Frame", {
+	Size = UDim2.fromOffset(8, 8),
+	Position = UDim2.new(0, 12, 0.5, -4),
+	BackgroundColor3 = THEME.muted,
+	BorderSizePixel = 0,
+}, header)
+round(titleDot, 99)
+
+create("TextLabel", {
+	Size = UDim2.fromOffset(180, HEADER_H),
+	Position = UDim2.fromOffset(26, 0),
+	BackgroundTransparency = 1,
+	Text = "Last Warzone | Smile B",
+	TextColor3 = THEME.text,
+	Font = Enum.Font.GothamBold,
+	TextSize = 13,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, header)
+
+local headerBadge = create("TextLabel", {
+	Size = UDim2.fromOffset(72, 20),
+	Position = UDim2.new(1, -138, 0.5, -10),
+	BackgroundColor3 = THEME.card,
+	Text = "OFF",
+	TextColor3 = THEME.muted,
+	Font = Enum.Font.GothamBold,
+	TextSize = 10,
+	BorderSizePixel = 0,
+}, header)
+round(headerBadge, 99)
+local headerBadgeStroke = stroke(headerBadge, THEME.border, 1, 0.4)
+
+local function makeHeaderBtn(text, xOff)
+	local b = create("TextButton", {
+		Size = UDim2.fromOffset(24, 24),
+		Position = UDim2.new(1, xOff, 0.5, -12),
+		BackgroundColor3 = THEME.card,
+		Text = text,
+		TextColor3 = THEME.text,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		BorderSizePixel = 0,
+	}, header)
+	round(b, 7)
+	bindHover(b, THEME.card, THEME.cardHover)
+	return b
+end
+local minBtn = makeHeaderBtn("\u{2013}", -60)
+local closeBtn = makeHeaderBtn("\u{00D7}", -30)
+
+-- Dragging header
+do
+	local dragInput, dragStart, startXY
+	trackConn(header.InputBegan:Connect(function(input)
+		if
+			input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch
+		then
+			dragInput = input
+			dragStart = input.Position
+			startXY = Vector2.new(panel.AbsolutePosition.X, panel.AbsolutePosition.Y)
+		end
+	end))
+	trackConn(UserInputService.InputChanged:Connect(function(input)
+		if not dragInput then
+			return
+		end
+		if
+			input == dragInput
+			or (
+				dragInput.UserInputType == Enum.UserInputType.MouseButton1
+				and input.UserInputType == Enum.UserInputType.MouseMovement
+			)
+		then
+			local d = input.Position - dragStart
+			local nx, ny = clampPanelXY(panel, startXY.X + d.X, startXY.Y + d.Y)
+			panel.Position = UDim2.fromOffset(nx, ny)
+		end
+	end))
+	trackConn(UserInputService.InputEnded:Connect(function(input)
+		if input == dragInput then
+			dragInput = nil
+		end
+	end))
+end
+
+local content = create("Frame", {
+	Name = "Content",
+	Size = UDim2.new(1, 0, 1, -HEADER_H),
+	Position = UDim2.fromOffset(0, HEADER_H),
+	BackgroundTransparency = 1,
+	ClipsDescendants = true,
+}, panel)
+
+local tabBar = create("Frame", {
+	Size = UDim2.new(1, -24, 0, 30),
+	Position = UDim2.fromOffset(12, 8),
+	BackgroundColor3 = THEME.bgAlt,
+	BorderSizePixel = 0,
+}, content)
+round(tabBar, 8)
+stroke(tabBar, THEME.border, 1, 0.45)
+
+local tabIndicator = create("Frame", {
+	Size = UDim2.new(1 / 3, -4, 1, -4),
+	Position = UDim2.fromOffset(2, 2),
+	BackgroundColor3 = THEME.accentDark,
+	BorderSizePixel = 0,
+	ZIndex = 1,
+}, tabBar)
+round(tabIndicator, 6)
+
+local pagesHolder = create("Frame", {
+	Size = UDim2.new(1, -24, 1, -(44 + FOOTER_H + 6)),
+	Position = UDim2.fromOffset(12, 44),
+	BackgroundTransparency = 1,
+}, content)
+
+-- Footer with Smile B credits
+do
+	local footer = create("Frame", {
+		Size = UDim2.new(1, 0, 0, FOOTER_H),
+		Position = UDim2.new(0, 0, 1, -FOOTER_H),
+		BackgroundColor3 = THEME.header,
+		BorderSizePixel = 0,
+	}, content)
+	round(footer, 12)
+	create("Frame", {
+		Size = UDim2.new(1, 0, 0, 10),
+		BackgroundColor3 = THEME.header,
+		BorderSizePixel = 0,
+	}, footer)
+	create("Frame", {
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.border,
+		BackgroundTransparency = 0.45,
+		BorderSizePixel = 0,
+	}, footer)
+	create("TextLabel", {
+		Size = UDim2.new(0.5, -12, 1, 0),
+		Position = UDim2.fromOffset(12, 0),
+		BackgroundTransparency = 1,
+		Text = "Last Warzone • 1x Safe",
+		TextColor3 = THEME.muted,
+		Font = Enum.Font.Gotham,
+		TextSize = 10,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, footer)
+	create("TextLabel", {
+		Size = UDim2.new(0.5, -12, 1, 0),
+		Position = UDim2.new(0.5, 0, 0, 0),
+		BackgroundTransparency = 1,
+		Text = "Credits: Smile B",
+		TextColor3 = THEME.accent,
+		Font = Enum.Font.GothamBold,
+		TextSize = 10,
+		TextXAlignment = Enum.TextXAlignment.Right,
+	}, footer)
+end
+
+local function sectionLabel(parent, text, yPos)
+	return create("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 14),
+		Position = UDim2.fromOffset(0, yPos),
+		BackgroundTransparency = 1,
+		Text = string.upper(text),
+		TextColor3 = THEME.muted,
+		Font = Enum.Font.GothamBold,
+		TextSize = 10,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, parent)
+end
+
+local function makeToggle(parent, yPos, height, labelText, initial, callback)
+	local row = create("Frame", {
+		Size = UDim2.new(1, 0, 0, height),
+		Position = UDim2.fromOffset(0, yPos),
+		BackgroundColor3 = THEME.bgAlt,
+		BackgroundTransparency = 0.2,
+		BorderSizePixel = 0,
+	}, parent)
+	round(row, 7)
+
+	create("TextLabel", {
+		Size = UDim2.new(1, -60, 1, 0),
+		Position = UDim2.fromOffset(10, 0),
+		BackgroundTransparency = 1,
+		Text = labelText,
+		TextColor3 = THEME.text,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, row)
+
+	local switch = create("TextButton", {
+		Size = UDim2.fromOffset(38, 19),
+		Position = UDim2.new(1, -46, 0.5, -9),
+		BackgroundColor3 = initial and THEME.good or THEME.track,
+		Text = "",
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+	}, row)
+	round(switch, 99)
+
+	local knob = create("Frame", {
+		Size = UDim2.fromOffset(13, 13),
+		Position = initial and UDim2.new(1, -16, 0.5, -6) or UDim2.new(0, 3, 0.5, -6),
+		BackgroundColor3 = Color3.fromRGB(248, 250, 255),
+		BorderSizePixel = 0,
+	}, switch)
+	round(knob, 99)
+
+	local on = initial
+	local function paint()
+		tween(knob, 0.14, { Position = on and UDim2.new(1, -16, 0.5, -6) or UDim2.new(0, 3, 0.5, -6) })
+		tween(switch, 0.14, { BackgroundColor3 = on and THEME.good or THEME.track })
+	end
+	trackConn(switch.Activated:Connect(function()
+		on = not on
+		paint()
+		callback(on)
+	end))
+	return {
+		set = function(v, silent)
+			on = not not v
+			paint()
+			if not silent then
+				callback(on)
+			end
+		end,
+		get = function()
+			return on
+		end,
+	}
+end
+
+local function makeSlider(parent, yPos, labelText, minVal, maxVal, step, initial, formatFn, onChanged)
+	local holder = create("Frame", {
+		Size = UDim2.new(1, 0, 0, 46),
+		Position = UDim2.fromOffset(0, yPos),
+		BackgroundColor3 = THEME.bgAlt,
+		BackgroundTransparency = 0.2,
+		BorderSizePixel = 0,
+	}, parent)
+	round(holder, 8)
+	pad(holder, 10, 10, 6, 6)
+
+	create("TextLabel", {
+		Size = UDim2.new(0.52, 0, 0, 16),
+		BackgroundTransparency = 1,
+		Text = labelText,
+		TextColor3 = THEME.text,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, holder)
+
+	local minusBtn = create("TextButton", {
+		Size = UDim2.fromOffset(18, 16),
+		Position = UDim2.new(1, -84, 0, 0),
+		BackgroundColor3 = THEME.card,
+		Text = "-",
+		TextColor3 = THEME.text,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		BorderSizePixel = 0,
+		ZIndex = 6,
+	}, holder)
+	round(minusBtn, 4)
+	bindHover(minusBtn, THEME.card, THEME.cardHover)
+
+	local valLbl = create("TextLabel", {
+		Size = UDim2.fromOffset(44, 16),
+		Position = UDim2.new(1, -64, 0, 0),
+		BackgroundTransparency = 1,
+		TextColor3 = THEME.accent,
+		Font = Enum.Font.Code,
+		TextSize = 12,
+	}, holder)
+
+	local plusBtn = create("TextButton", {
+		Size = UDim2.fromOffset(18, 16),
+		Position = UDim2.new(1, -18, 0, 0),
+		BackgroundColor3 = THEME.card,
+		Text = "+",
+		TextColor3 = THEME.text,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		BorderSizePixel = 0,
+		ZIndex = 6,
+	}, holder)
+	round(plusBtn, 4)
+	bindHover(plusBtn, THEME.card, THEME.cardHover)
+
+	local trackFrame = create("Frame", {
+		Size = UDim2.new(1, 0, 0, 6),
+		Position = UDim2.new(0, 0, 1, -9),
+		BackgroundColor3 = THEME.track,
+		BorderSizePixel = 0,
+	}, holder)
+	round(trackFrame, 99)
+
+	local fill = create("Frame", {
+		Size = UDim2.fromScale(0, 1),
+		BackgroundColor3 = THEME.accent,
+		BorderSizePixel = 0,
+	}, trackFrame)
+	round(fill, 99)
+
+	local knob = create("Frame", {
+		Size = UDim2.fromOffset(14, 14),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0, 0.5),
+		BackgroundColor3 = Color3.fromRGB(246, 250, 255),
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, trackFrame)
+	round(knob, 99)
+	stroke(knob, THEME.accent, 2, 0)
+
+	local hitArea = create("TextButton", {
+		Size = UDim2.new(1, 10, 0, 20),
+		Position = UDim2.new(0, -5, 1, -16),
+		BackgroundTransparency = 1,
+		Text = "",
+		AutoButtonColor = false,
+		ZIndex = 5,
+	}, holder)
+
+	local logScale = maxVal == MAX_DAMAGE
+	local value = math.clamp(initial, minVal, maxVal)
+	local fmt = formatFn
+		or function(v)
+			return step >= 1 and tostring(math.floor(v + 0.5)) or string.format("%.1f", v)
+		end
+
+	local function refresh()
+		local alpha = math.clamp((value - minVal) / math.max(maxVal - minVal, 1e-6), 0, 1)
+		if logScale then
+			alpha = math.log(1 + value) / math.log(1 + maxVal)
+		end
+		fill.Size = UDim2.fromScale(alpha, 1)
+		knob.Position = UDim2.fromScale(alpha, 0.5)
+		valLbl.Text = fmt(value)
+	end
+
+	local function setVal(v, fire)
+		local snapped = math.clamp(math.floor((v - minVal) / step + 0.5) * step + minVal, minVal, maxVal)
+		if snapped ~= value then
+			value = snapped
+			refresh()
+			if fire and onChanged then
+				onChanged(value)
+			end
+		else
+			refresh()
+		end
+	end
+
+	local activeInput = nil
+	local function setFromX(x)
+		local rel = math.clamp((x - trackFrame.AbsolutePosition.X) / math.max(trackFrame.AbsoluteSize.X, 1), 0, 1)
+		if logScale then
+			local raw = math.exp(rel * math.log(1 + maxVal)) - 1
+			local quantum = math.max(step, 10 ^ (math.floor(math.log10(math.max(1, raw))) - 2))
+			setVal(rel >= 0.997 and maxVal or math.round(raw / quantum) * quantum, true)
+		else
+			setVal(minVal + (maxVal - minVal) * rel, true)
+		end
+	end
+
+	trackConn(hitArea.InputBegan:Connect(function(input)
+		if
+			input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch
+		then
+			activeInput = input
+			setFromX(input.Position.X)
+		end
+	end))
+	trackConn(UserInputService.InputChanged:Connect(function(input)
+		if not activeInput then
+			return
+		end
+		if
+			input == activeInput
+			or (
+				activeInput.UserInputType == Enum.UserInputType.MouseButton1
+				and input.UserInputType == Enum.UserInputType.MouseMovement
+			)
+		then
+			setFromX(input.Position.X)
+		end
+	end))
+	trackConn(UserInputService.InputEnded:Connect(function(input)
+		if input == activeInput then
+			activeInput = nil
+		end
+	end))
+	trackConn(minusBtn.Activated:Connect(function()
+		setVal(
+			value - (logScale and math.max(step, 10 ^ (math.ceil(math.log10(math.max(value, 1))) - 3)) or step),
+			true
+		)
+	end))
+	trackConn(plusBtn.Activated:Connect(function()
+		setVal(
+			value + (logScale and math.max(step, 10 ^ (math.floor(math.log10(math.max(value, 1))) - 2)) or step),
+			true
+		)
+	end))
+
+	refresh()
+	return {
+		set = function(v, fire)
+			setVal(v, fire == true)
+		end,
+		get = function()
+			return value
+		end,
+	}
+end
+
+-- Tabs
+local TAB_NAMES = { "Bot", "Tuner", "Config" }
+local tabButtons, tabPages = {}, {}
+
+local function selectTab(idx)
+	tween(tabIndicator, 0.16, { Position = UDim2.new((idx - 1) / 3, 2, 0, 2) })
+	for i, name in ipairs(TAB_NAMES) do
+		local active = (i == idx)
+		tabPages[name].Visible = active
+		tabButtons[i].TextColor3 = active and THEME.white or THEME.subtext
+	end
+end
+
+for i, name in ipairs(TAB_NAMES) do
+	local btn = create("TextButton", {
+		Size = UDim2.fromScale(1 / 3, 1),
+		Position = UDim2.fromScale((i - 1) / 3, 0),
+		BackgroundTransparency = 1,
+		Text = name,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		TextColor3 = i == 1 and THEME.white or THEME.subtext,
+		ZIndex = 2,
+	}, tabBar)
+	local page = create("Frame", {
+		Name = name .. "Page",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Visible = (i == 1),
+	}, pagesHolder)
+	tabButtons[i] = btn
+	tabPages[name] = page
+	trackConn(btn.Activated:Connect(function()
+		selectTab(i)
+	end))
+end
+
+----------------------------------------------------------------------------
+-- BOT TAB
+----------------------------------------------------------------------------
+local botPage = tabPages.Bot
+
+local heroCard = create("Frame", {
+	Size = UDim2.new(1, 0, 0, 72),
+	BackgroundColor3 = THEME.card,
+	BorderSizePixel = 0,
+}, botPage)
+round(heroCard, 10)
+local heroStroke = stroke(heroCard, THEME.border, 1, 0.25)
+
+local statePill = create("TextLabel", {
+	Size = UDim2.fromOffset(82, 20),
+	Position = UDim2.fromOffset(10, 8),
+	BackgroundColor3 = THEME.muted,
+	BackgroundTransparency = 0.80,
+	Text = "OFF",
+	TextColor3 = THEME.muted,
+	Font = Enum.Font.GothamBold,
+	TextSize = 10,
+	BorderSizePixel = 0,
+}, heroCard)
+round(statePill, 99)
+
+local levelLabel = create("TextLabel", {
+	Size = UDim2.new(1, -110, 0, 20),
+	Position = UDim2.fromOffset(100, 8),
+	BackgroundTransparency = 1,
+	Text = "Waiting...",
+	TextColor3 = THEME.subtext,
+	Font = Enum.Font.Code,
+	TextSize = 11,
+	TextXAlignment = Enum.TextXAlignment.Right,
+}, heroCard)
+
+local statusReason = create("TextLabel", {
+	Size = UDim2.new(1, -20, 0, 36),
+	Position = UDim2.fromOffset(10, 31),
+	BackgroundTransparency = 1,
+	Text = "Initializing Last Warzone...",
+	TextColor3 = THEME.text,
+	Font = Enum.Font.Gotham,
+	TextSize = 11,
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+}, heroCard)
+
+local function statTile(xScale, xOff, yPos, title)
+	local tile = create("Frame", {
+		Size = UDim2.new(0.5, -3, 0, 36),
+		Position = UDim2.new(xScale, xOff, 0, yPos),
+		BackgroundColor3 = THEME.card,
+		BorderSizePixel = 0,
+	}, botPage)
+	round(tile, 8)
+	stroke(tile, THEME.border, 1, 0.5)
+	create("TextLabel", {
+		Size = UDim2.new(1, -16, 0, 12),
+		Position = UDim2.fromOffset(8, 4),
+		BackgroundTransparency = 1,
+		Text = string.upper(title),
+		TextColor3 = THEME.muted,
+		Font = Enum.Font.GothamBold,
+		TextSize = 9,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, tile)
+	return create("TextLabel", {
+		Size = UDim2.new(1, -16, 0, 16),
+		Position = UDim2.fromOffset(8, 16),
+		BackgroundTransparency = 1,
+		Text = "-",
+		TextColor3 = THEME.text,
+		Font = Enum.Font.Code,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, tile)
+end
+
+local statDps = statTile(0, 0, 78, "Squad DPS")
+local statSoldiers = statTile(0.5, 3, 78, "Soldiers")
+local statCoins = statTile(0, 0, 118, "Session Coins")
+local statRuns = statTile(0.5, 3, 118, "Wins / Speed")
+
+sectionLabel(botPage, "Automation & Farm", 160)
+
+----------------------------------------------------------------------------
+-- TUNER TAB
+----------------------------------------------------------------------------
+local tunerPage = tabPages.Tuner
+
+local dpsCard = create("Frame", {
+	Size = UDim2.new(1, 0, 0, 50),
+	BackgroundColor3 = THEME.card,
+	BorderSizePixel = 0,
+}, tunerPage)
+round(dpsCard, 10)
+stroke(dpsCard, THEME.border, 1, 0.35)
+
+local dpsCurTitle = create("TextLabel", {
+	Size = UDim2.new(0.5, -10, 0, 14),
+	Position = UDim2.fromOffset(10, 8),
+	BackgroundTransparency = 1,
+	Text = "CURRENT DPS / UNIT",
+	TextColor3 = THEME.muted,
+	Font = Enum.Font.GothamBold,
+	TextSize = 9,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, dpsCard)
+local dpsCurVal = create("TextLabel", {
+	Size = UDim2.new(0.5, -10, 0, 20),
+	Position = UDim2.fromOffset(10, 23),
+	BackgroundTransparency = 1,
+	Text = "-",
+	TextColor3 = THEME.text,
+	Font = Enum.Font.Code,
+	TextSize = 14,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, dpsCard)
+create("TextLabel", {
+	Size = UDim2.new(0.5, -10, 0, 14),
+	Position = UDim2.new(0.5, 0, 0, 8),
+	BackgroundTransparency = 1,
+	Text = "SLIDER PREVIEW",
+	TextColor3 = THEME.muted,
+	Font = Enum.Font.GothamBold,
+	TextSize = 9,
+	TextXAlignment = Enum.TextXAlignment.Right,
+}, dpsCard)
+local dpsPrevVal = create("TextLabel", {
+	Size = UDim2.new(0.5, -10, 0, 20),
+	Position = UDim2.new(0.5, 0, 0, 23),
+	BackgroundTransparency = 1,
+	Text = "-",
+	TextColor3 = THEME.accent,
+	Font = Enum.Font.Code,
+	TextSize = 14,
+	TextXAlignment = Enum.TextXAlignment.Right,
+}, dpsCard)
+
+sectionLabel(tunerPage, "Weapon Stats", 58)
+
+local selectedTier = "All"
+local fireRateSlider, damageSlider, updateDpsPreview, applyBtn, resetBtn
+
+fireRateSlider = makeSlider(
+	tunerPage,
+	76,
+	"Fire Rate",
+	0,
+	MAX_RATE,
+	0.5,
+	MAX_RATE,
+	function(v)
+		return shortStat(v, MAX_RATE)
+	end,
+	function()
+		if updateDpsPreview then
+			updateDpsPreview()
+		end
+	end
+)
+damageSlider = makeSlider(
+	tunerPage,
+	128,
+	"Damage",
+	0,
+	MAX_DAMAGE,
+	0.5,
+	MAX_DAMAGE,
+	function(v)
+		return shortStat(v, MAX_DAMAGE)
+	end,
+	function()
+		if updateDpsPreview then
+			updateDpsPreview()
+		end
+	end
+)
+
+sectionLabel(tunerPage, "Target Tier", 182)
+
+local chipsScroll = create("ScrollingFrame", {
+	Size = UDim2.new(1, 0, 0, 32),
+	Position = UDim2.fromOffset(0, 200),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 0,
+	ScrollingDirection = Enum.ScrollingDirection.X,
+	AutomaticCanvasSize = Enum.AutomaticSize.X,
+	CanvasSize = UDim2.fromOffset(0, 0),
+}, tunerPage)
+create("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	HorizontalAlignment = #WEAPONS <= 8 and Enum.HorizontalAlignment.Center or Enum.HorizontalAlignment.Left,
+	VerticalAlignment = Enum.VerticalAlignment.Center,
+	Padding = UDim.new(0, 5),
+}, chipsScroll)
+
+local chipButtons = {}
+local function updateTunerButtonsText()
+	if selectedTier == "All" then
+		applyBtn.Text = "Apply to All Tiers"
+		resetBtn.Text = "Reset All"
+	else
+		applyBtn.Text = "Apply to Tier " .. selectedTier
+		resetBtn.Text = "Reset T" .. selectedTier
+	end
+end
+
+updateDpsPreview = function()
+	local frLv, dmgLv = getProfileLevels()
+	local tier = tonumber(selectedTier) or getBaseWeaponTier()
+	local w = WEAPONS[tier] or WEAPONS[1]
+	local cur = computeSoldierDps(w and w.fireRate or 0, w and w.damage or 0, frLv, dmgLv)
+	local prv = computeSoldierDps(fireRateSlider.get(), damageSlider.get(), frLv, dmgLv)
+	dpsCurTitle.Text = string.format("T%d CURRENT / UNIT", tier)
+	dpsCurVal.Text = formatCompact(cur)
+	dpsPrevVal.Text = formatCompact(prv)
+	dpsPrevVal.TextColor3 = prv > cur + 0.05 and THEME.good or (prv < cur - 0.05 and THEME.bad or THEME.accent)
+end
+
+local function paintChips()
+	for c, st in pairs(chipButtons) do
+		local on = (c.Text == selectedTier)
+		c.BackgroundColor3 = on and THEME.accentDark or THEME.card
+		c.TextColor3 = on and THEME.white or THEME.subtext
+		st.Transparency = on and 1 or 0.25
+	end
+end
+
+local function makeChip(text, width)
+	local c = create("TextButton", {
+		Size = UDim2.fromOffset(width, 28),
+		BackgroundColor3 = THEME.card,
+		Text = text,
+		TextSize = 11,
+		Font = Enum.Font.GothamBold,
+		TextColor3 = THEME.subtext,
+		BorderSizePixel = 0,
+	}, chipsScroll)
+	round(c, 7)
+	chipButtons[c] = stroke(c, THEME.border, 1, 0.25)
+	bindHover(c, THEME.card, THEME.cardHover, function()
+		return c.Text == selectedTier
+	end)
+	trackConn(c.Activated:Connect(function()
+		selectedTier = text
+		paintChips()
+		local idx = tonumber(text) or getBaseWeaponTier()
+		if WEAPONS[idx] then
+			fireRateSlider.set(WEAPONS[idx].fireRate or 0, false)
+			damageSlider.set(WEAPONS[idx].damage or 0, false)
+		end
+		updateTunerButtonsText()
+		updateDpsPreview()
+	end))
+end
+makeChip("All", 36)
+for i = 1, #WEAPONS do
+	makeChip(tostring(i), 29)
+end
+paintChips()
+
+applyBtn = create("TextButton", {
+	Size = UDim2.new(1, 0, 0, 36),
+	Position = UDim2.fromOffset(0, 242),
+	BackgroundColor3 = THEME.accent,
+	Text = "Apply to All Tiers",
+	TextColor3 = THEME.white,
+	Font = Enum.Font.GothamBold,
+	TextSize = 13,
+	BorderSizePixel = 0,
+}, tunerPage)
+round(applyBtn, 9)
+bindHover(applyBtn, THEME.accent, THEME.accentHover)
+
+local presetsRow = create("Frame", {
+	Size = UDim2.new(1, 0, 0, 30),
+	Position = UDim2.fromOffset(0, 286),
+	BackgroundTransparency = 1,
+}, tunerPage)
+create("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6) }, presetsRow)
+
+local function presetBtn(text)
+	local b = create("TextButton", {
+		Size = UDim2.new(1 / 3, -4, 1, 0),
+		BackgroundColor3 = THEME.card,
+		Text = text,
+		TextColor3 = THEME.text,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 11,
+		BorderSizePixel = 0,
+	}, presetsRow)
+	round(b, 8)
+	stroke(b, THEME.border, 1, 0.35)
+	bindHover(b, THEME.card, THEME.cardHover)
+	return b
+end
+local maxBtn = presetBtn("MAX")
+local highBtn = presetBtn("High (1M)")
+resetBtn = presetBtn("Reset All")
+
+local tunerNote = create("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 24),
+	Position = UDim2.fromOffset(0, 322),
+	BackgroundTransparency = 1,
+	Text = "MAX uses fastest volley interval and 1B damage.",
+	TextColor3 = THEME.muted,
+	Font = Enum.Font.Gotham,
+	TextSize = 10,
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, tunerPage)
+
+----------------------------------------------------------------------------
+-- CONFIG TAB
+----------------------------------------------------------------------------
+local configPage = tabPages.Config
+sectionLabel(configPage, "Steering & Economy", 0)
+
+makeSlider(configPage, 18, "Lookahead (studs)", 40, 120, 5, config.lookahead, function(v)
+	return tostring(math.floor(v + 0.5))
+end, function(v)
+	config.lookahead = v
+end)
+
+makeToggle(configPage, 68, 25, "Target Loot & Gems (when safe)", config.targetLoot, function(on)
+	config.targetLoot = on
+end)
+makeToggle(configPage, 95, 25, "Early Gate Pumping", config.earlyGatePump, function(on)
+	config.earlyGatePump = on
+end)
+
+local markerPart = nil
+local function setMarkerVisible(vis)
+	if not vis then
+		if markerPart then
+			markerPart:Destroy()
+			markerPart = nil
+		end
+		return
+	end
+	if not markerPart and workspace.CurrentCamera then
+		markerPart = create("Part", {
+			Name = "StatTunerTargetMarker",
+			Shape = Enum.PartType.Cylinder,
+			Size = Vector3.new(0.45, 2.6, 2.6),
+			Orientation = Vector3.new(0, 0, 90),
+			Anchored = true,
+			CanCollide = false,
+			CanQuery = false,
+			CanTouch = false,
+			CastShadow = false,
+			Material = Enum.Material.Neon,
+			Transparency = 1,
+			Color = THEME.accent,
+		}, workspace.CurrentCamera)
+	end
+end
+
+makeToggle(configPage, 122, 25, "Show 3D Target Marker", config.showMarker, function(on)
+	config.showMarker = on
+	setMarkerVisible(on)
+end)
+makeToggle(configPage, 149, 25, "Auto-buy Upgrades (Coins)", config.autoBuyCore, function(on)
+	config.autoBuyCore = on
+end)
+makeToggle(configPage, 176, 25, "Auto-buy Soldiers (Spends Gems)", config.autoSoldier, function(on)
+	config.autoSoldier = on
+end)
+makeToggle(configPage, 203, 25, "Idle Input (Anti-AFK)", config.antiAfk, function(on)
+	config.antiAfk = on
+end)
+
+sectionLabel(configPage, "Event Log", 234)
+local clearLogBtn = create("TextButton", {
+	Size = UDim2.fromOffset(44, 14),
+	Position = UDim2.new(1, -44, 0, 234),
+	BackgroundTransparency = 1,
+	Text = "CLEAR",
+	TextColor3 = THEME.accent,
+	Font = Enum.Font.GothamBold,
+	TextSize = 9,
+}, configPage)
+
+local logScroll = create("ScrollingFrame", {
+	Size = UDim2.new(1, 0, 0, 102),
+	Position = UDim2.fromOffset(0, 252),
+	BackgroundColor3 = THEME.bgAlt,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 3,
+	ScrollBarImageColor3 = THEME.border,
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	CanvasSize = UDim2.fromOffset(0, 0),
+}, configPage)
+round(logScroll, 8)
+stroke(logScroll, THEME.border, 1, 0.4)
+pad(logScroll, 8, 8, 6, 6)
+
+local logText = create("TextLabel", {
+	Size = UDim2.new(1, -6, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	Text = "",
+	TextColor3 = THEME.subtext,
+	Font = Enum.Font.Code,
+	TextSize = 10,
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+}, logScroll)
+
+local logLines = {}
+local sessionStart = os.clock()
+local function pushLog(msg)
+	local t = math.floor(os.clock() - sessionStart)
+	table.insert(logLines, 1, string.format("[%02d:%02d] %s", math.floor(t / 60), t % 60, msg))
+	while #logLines > CONST.MAX_LOG_LINES do
+		table.remove(logLines)
+	end
+	logText.Text = table.concat(logLines, "\n")
+end
+trackConn(clearLogBtn.Activated:Connect(function()
+	table.clear(logLines)
+	logText.Text = ""
+end))
+
+local function report(key, msg, delay)
+	local t = os.clock()
+	if t < (controller.warnings[key] or 0) then
+		return
+	end
+	controller.warnings[key] = t + (delay or 15)
+	pushLog(msg)
+	warn("[LastWarzone] " .. msg)
+end
+
+trackConn(LocalPlayer.Idled:Connect(function()
+	if not alive or not config.antiAfk then
+		return
+	end
+	local ok, err = pcall(function()
+		local vu = game:GetService("VirtualUser")
+		vu:CaptureController()
+		vu:ClickButton2(Vector2.zero)
+	end)
+	if not ok then
+		report("idle", "Idle input unavailable: " .. tostring(err), 300)
+	end
+end))
+
+----------------------------------------------------------------------------
+-- REOPEN / MINIMIZE / CLOSE / HOTKEY / VIEWPORT CLAMP
+----------------------------------------------------------------------------
+local reopenBtn = create("TextButton", {
+	Name = "Reopen",
+	Size = UDim2.fromOffset(162, 34),
+	Position = UDim2.new(0, 14, 1, -48),
+	BackgroundColor3 = THEME.accentDark,
+	Text = "Last Warzone [RShift]",
+	TextColor3 = THEME.white,
+	Font = Enum.Font.GothamBold,
+	TextSize = 11,
+	BorderSizePixel = 0,
+	Visible = false,
+}, screenGui)
+round(reopenBtn, 9)
+stroke(reopenBtn, THEME.accent, 1, 0.35)
+bindHover(reopenBtn, THEME.accentDark, THEME.accent)
+
+local function setPanelOpen(open)
+	panel.Visible = open
+	reopenBtn.Visible = not open
+end
+trackConn(reopenBtn.Activated:Connect(function()
+	setPanelOpen(true)
+end))
+trackConn(closeBtn.Activated:Connect(function()
+	setPanelOpen(false)
+end))
+
+local minimized = false
+trackConn(minBtn.Activated:Connect(function()
+	minimized = not minimized
+	local targetH = minimized and HEADER_H or PANEL_H
+	if minimized then
+		content.Visible = false
+	end
+	local props = { Size = UDim2.fromOffset(PANEL_W, targetH) }
+	if not minimized then
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		local maxY = math.max(6, vp.Y - PANEL_H - 6)
+		if panel.AbsolutePosition.Y > maxY then
+			props.Position = UDim2.fromOffset(panel.AbsolutePosition.X, maxY)
+		end
+		task.delay(0.06, function()
+			if alive and not minimized then
+				content.Visible = true
+			end
+		end)
+	end
+	tween(panel, 0.18, props)
+	minBtn.Text = minimized and "+" or "\u{2013}"
+end))
+
+trackConn(UserInputService.InputBegan:Connect(function(input, processed)
+	if not processed and input.KeyCode == Enum.KeyCode.RightShift then
+		setPanelOpen(not panel.Visible)
+	end
+end))
+
+local vpConn = nil
+local function attachCameraListener()
+	if vpConn then
+		vpConn:Disconnect()
+		vpConn = nil
+	end
+	local cam = workspace.CurrentCamera
+	if not cam then
+		return
+	end
+	vpConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+		local nx, ny = clampPanelXY(panel, panel.AbsolutePosition.X, panel.AbsolutePosition.Y)
+		panel.Position = UDim2.fromOffset(nx, ny)
+	end)
+end
+attachCameraListener()
+trackConn(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+	attachCameraListener()
+	if config.showMarker then
+		if markerPart then
+			markerPart:Destroy()
+			markerPart = nil
+		end
+		setMarkerVisible(true)
+	end
+end))
+
+----------------------------------------------------------------------------
+-- FPS BOOST, 3D RENDER & ENEMY CLEANER
+----------------------------------------------------------------------------
+local fpsState = {
+	shadows = setmetatable({}, { __mode = "k" }),
+	effects = setmetatable({}, { __mode = "k" }),
+	globalShadows = Lighting.GlobalShadows,
+	quality = nil,
+	decoration = nil,
+}
+
+local function applyFpsToInst(inst)
+	if inst:IsA("BasePart") then
+		if fpsState.shadows[inst] == nil then
+			fpsState.shadows[inst] = inst.CastShadow
+		end
+		inst.CastShadow = false
+	elseif
+		inst:IsA("ParticleEmitter")
+		or inst:IsA("Trail")
+		or inst:IsA("Beam")
+		or inst:IsA("Fire")
+		or inst:IsA("Smoke")
+		or inst:IsA("Sparkles")
+		or inst:IsA("PostEffect")
+	then
+		if fpsState.effects[inst] == nil then
+			fpsState.effects[inst] = inst.Enabled
+		end
+		inst.Enabled = false
+	end
+end
+
+local function applyFpsPass()
+	for _, inst in ipairs(Lighting:GetChildren()) do
+		applyFpsToInst(inst)
+	end
+	for _, inst in ipairs(workspace:GetDescendants()) do
+		applyFpsToInst(inst)
+	end
+end
+
+local function setFpsBoost(on)
+	config.fpsBoost = on
+	if on then
+		fpsState.globalShadows = Lighting.GlobalShadows
+		Lighting.GlobalShadows = false
+		local terrain = workspace:FindFirstChildOfClass("Terrain")
+		if terrain then
+			pcall(function()
+				if fpsState.decoration == nil then
+					fpsState.decoration = terrain.Decoration
+				end
+				terrain.Decoration = false
+			end)
+		end
+		pcall(function()
+			local rSet = settings().Rendering
+			if fpsState.quality == nil then
+				fpsState.quality = rSet.QualityLevel
+			end
+			rSet.QualityLevel = Enum.QualityLevel.Level01
+		end)
+		applyFpsPass()
+	else
+		Lighting.GlobalShadows = fpsState.globalShadows
+		local terrain = workspace:FindFirstChildOfClass("Terrain")
+		if terrain and fpsState.decoration ~= nil then
+			pcall(function()
+				terrain.Decoration = fpsState.decoration
+			end)
+			fpsState.decoration = nil
+		end
+		if fpsState.quality ~= nil then
+			pcall(function()
+				settings().Rendering.QualityLevel = fpsState.quality
+			end)
+			fpsState.quality = nil
+		end
+		for inst, val in pairs(fpsState.shadows) do
+			if inst.Parent then
+				inst.CastShadow = val
+			end
+		end
+		for inst, val in pairs(fpsState.effects) do
+			if inst.Parent then
+				inst.Enabled = val
+			end
+		end
+		table.clear(fpsState.shadows)
+		table.clear(fpsState.effects)
+	end
+end
+
+local function setRender3dOff(off)
+	local ok, err = pcall(function()
+		RunService:Set3dRenderingEnabled(not off)
+	end)
+	if ok then
+		config.render3dOff = off
+		return true
+	end
+	report("render3d", "3D Render toggle unavailable: " .. tostring(err), 60)
+	return false
+end
+
+local function clearEnemiesAndMiniBosses()
+	if not runner or runner.phase ~= "running" then
+		return
+	end
+	if type(runner.enemies) == "table" and #runner.enemies > 0 then
+		for i = #runner.enemies, 1, -1 do
+			local e = runner.enemies[i]
+			e.hp = 0
+			e.alive = false
+			e.dead = true
+			local model = e.anim and e.anim.model
+			if model and model.Parent then
+				pcall(model.PivotTo, model, CFrame.new(0, -500, 0))
+			end
+			table.remove(runner.enemies, i)
+		end
+	end
+	-- Remove mid-run mini-bosses; keep final boss (endGame == true) so wins finish.
+	if type(runner.bosses) == "table" and #runner.bosses > 0 then
+		for i = #runner.bosses, 1, -1 do
+			local b = runner.bosses[i]
+			if b.endGame ~= true then
+				b.hp = 0
+				b.alive = false
+				b.dead = true
+				local model = b.anim and b.anim.model
+				if model and model.Parent then
+					pcall(model.PivotTo, model, CFrame.new(0, -500, 0))
+				end
+				table.remove(runner.bosses, i)
+			end
+		end
+	end
+end
+
+----------------------------------------------------------------------------
+-- HACKER VIEW (Pooled 2D Screen-Space Tactical Overlays & Live Telemetry)
+----------------------------------------------------------------------------
+local hv = {
+	gui = nil,
+	hud = nil,
+	hudLine1 = nil,
+	hudLine2 = nil,
+	aimLine = nil,
+	reticle = nil,
+	reticleStroke = nil,
+	gates = {},
+	boxes = {},
+	fps = 60,
+	lastTick = os.clock(),
+}
+
+do
+	local MAX_GATES, MAX_BOXES = 6, 12
+	local ov = create("ScreenGui", {
+		Name = "LastWarzoneHackerOverlay",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+		DisplayOrder = 90,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	}, PlayerGui)
+	hv.gui = ov
+
+	local hudBox = create("Frame", {
+		Size = UDim2.fromOffset(470, 42),
+		Position = UDim2.new(0.5, -235, 0, 8),
+		BackgroundColor3 = Color3.fromRGB(10, 14, 20),
+		BackgroundTransparency = 0.22,
+		BorderSizePixel = 0,
+		Visible = false,
+	}, ov)
+	round(hudBox, 8)
+	stroke(hudBox, THEME.accent, 1, 0.35)
+	hv.hud = hudBox
+
+	hv.hudLine1 = create("TextLabel", {
+		Size = UDim2.new(1, -16, 0, 16),
+		Position = UDim2.fromOffset(8, 4),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextColor3 = THEME.accent,
+		Font = Enum.Font.Code,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, hudBox)
+
+	hv.hudLine2 = create("TextLabel", {
+		Size = UDim2.new(1, -16, 0, 16),
+		Position = UDim2.fromOffset(8, 21),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextColor3 = THEME.text,
+		Font = Enum.Font.Code,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, hudBox)
+
+	hv.aimLine = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BorderSizePixel = 0,
+		BackgroundTransparency = 0.15,
+		Visible = false,
+		ZIndex = 3,
+	}, ov)
+
+	hv.reticle = create("Frame", {
+		Size = UDim2.fromOffset(18, 18),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Visible = false,
+		ZIndex = 4,
+	}, ov)
+	round(hv.reticle, 4)
+	hv.reticleStroke = stroke(hv.reticle, THEME.accent, 2, 0.1)
+
+	for i = 1, MAX_GATES do
+		local bar = create("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			BorderSizePixel = 0,
+			BackgroundTransparency = 0.25,
+			Visible = false,
+			ZIndex = 2,
+		}, ov)
+		local lbl = create("TextLabel", {
+			Size = UDim2.fromOffset(150, 18),
+			AnchorPoint = Vector2.new(0.5, 1),
+			BackgroundColor3 = Color3.fromRGB(10, 14, 20),
+			BackgroundTransparency = 0.25,
+			BorderSizePixel = 0,
+			Font = Enum.Font.Code,
+			TextSize = 11,
+			TextColor3 = THEME.white,
+			Visible = false,
+			ZIndex = 5,
+		}, ov)
+		round(lbl, 4)
+		hv.gates[i] = { bar = bar, lbl = lbl }
+	end
+
+	for i = 1, MAX_BOXES do
+		local box = create("Frame", {
+			Size = UDim2.fromOffset(32, 32),
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			Visible = false,
+			ZIndex = 2,
+		}, ov)
+		round(box, 4)
+		local st = stroke(box, THEME.loot, 1.5, 0.15)
+		local lbl = create("TextLabel", {
+			Size = UDim2.fromOffset(132, 16),
+			AnchorPoint = Vector2.new(0.5, 1),
+			BackgroundColor3 = Color3.fromRGB(10, 14, 20),
+			BackgroundTransparency = 0.30,
+			BorderSizePixel = 0,
+			Font = Enum.Font.Code,
+			TextSize = 10,
+			TextColor3 = THEME.white,
+			Visible = false,
+			ZIndex = 5,
+		}, ov)
+		round(lbl, 4)
+		hv.boxes[i] = { box = box, stroke = st, lbl = lbl }
+	end
+end
+
+local function hideHackerView()
+	if hv.hud.Visible then
+		hv.hud.Visible = false
+	end
+	if hv.aimLine.Visible then
+		hv.aimLine.Visible = false
+		hv.reticle.Visible = false
+	end
+	for _, g in ipairs(hv.gates) do
+		if g.bar.Visible then
+			g.bar.Visible = false
+			g.lbl.Visible = false
+		end
+	end
+	for _, b in ipairs(hv.boxes) do
+		if b.box.Visible then
+			b.box.Visible = false
+			b.lbl.Visible = false
+		end
+	end
+end
+
+local function updateHackerView(sq, aimX, targetZ, badge, reason, fwdSpeed, latSpeed)
+	if not config.hackerView or config.render3dOff or not alive then
+		hideHackerView()
+		return
+	end
+	local col = BADGE_COLORS[badge] or THEME.accent
+	hv.hud.Visible = true
+	hv.hudLine1.Text = string.format(
+		"[HACKER] %s | FPS:%d | SPD:%.0f/%.0f | RNG:%.0fst | DPS:%s | UNITS:%d",
+		badge,
+		math.floor(hv.fps + 0.5),
+		fwdSpeed,
+		latSpeed,
+		sq.range,
+		formatCompact(sq.totalDps),
+		sq.count
+	)
+	hv.hudLine2.Text = string.format("AIM X:%+.2f  Z:%.1f  >>  %s", aimX, targetZ, reason)
+	hv.hudLine2.TextColor3 = col
+
+	local cam = workspace.CurrentCamera
+	if not cam then
+		return
+	end
+
+	local pStart = cam:WorldToViewportPoint(Vector3.new(sq.squadX, 1.2, sq.front))
+	local pEnd = cam:WorldToViewportPoint(Vector3.new(aimX, 1.2, targetZ))
+	if pStart.Z > 0.5 and pEnd.Z > 0.5 then
+		local dx, dy = pEnd.X - pStart.X, pEnd.Y - pStart.Y
+		local len = math.sqrt(dx * dx + dy * dy)
+		hv.aimLine.Position = UDim2.fromOffset((pStart.X + pEnd.X) * 0.5, (pStart.Y + pEnd.Y) * 0.5)
+		hv.aimLine.Size = UDim2.fromOffset(math.max(len, 2), 2)
+		hv.aimLine.Rotation = math.deg(math.atan2(dy, dx))
+		hv.aimLine.BackgroundColor3 = col
+		hv.aimLine.Visible = true
+
+		hv.reticle.Position = UDim2.fromOffset(pEnd.X, pEnd.Y)
+		hv.reticleStroke.Color = col
+		hv.reticle.Visible = true
+	else
+		hv.aimLine.Visible = false
+		hv.reticle.Visible = false
+	end
+
+	local viz = controller.viz
+	local gList = viz and viz.gates or {}
+	for i, slot in ipairs(hv.gates) do
+		local g = gList[i]
+		if g then
+			local pL = cam:WorldToViewportPoint(Vector3.new(g.x - g.hw, 1.8, g.z))
+			local pR = cam:WorldToViewportPoint(Vector3.new(g.x + g.hw, 1.8, g.z))
+			local pC = cam:WorldToViewportPoint(Vector3.new(g.x, 4.0, g.z))
+			if pL.Z > 0.5 and pR.Z > 0.5 and pC.Z > 0.5 then
+				local dx, dy = pR.X - pL.X, pR.Y - pL.Y
+				local len = math.sqrt(dx * dx + dy * dy)
+				local gCol = g.isRed and THEME.bad or (g.gain > 0 and THEME.good or THEME.warn)
+				slot.bar.Position = UDim2.fromOffset((pL.X + pR.X) * 0.5, (pL.Y + pR.Y) * 0.5)
+				slot.bar.Size = UDim2.fromOffset(math.max(len, 8), 3)
+				slot.bar.Rotation = math.deg(math.atan2(dy, dx))
+				slot.bar.BackgroundColor3 = gCol
+				slot.bar.Visible = true
+
+				slot.lbl.Position = UDim2.fromOffset(pC.X, pC.Y)
+				slot.lbl.TextColor3 = gCol
+				slot.lbl.Text = g.text
+				slot.lbl.Visible = true
+			else
+				slot.bar.Visible = false
+				slot.lbl.Visible = false
+			end
+		else
+			slot.bar.Visible = false
+			slot.lbl.Visible = false
+		end
+	end
+
+	local bList = viz and viz.boxes or {}
+	for i, slot in ipairs(hv.boxes) do
+		local item = bList[i]
+		if item then
+			local pC = cam:WorldToViewportPoint(Vector3.new(item.x, 2.0, item.z))
+			if pC.Z > 0.5 then
+				local sz = math.clamp(math.floor(420 / math.max(pC.Z, 8)), 18, 56)
+				slot.box.Position = UDim2.fromOffset(pC.X, pC.Y)
+				slot.box.Size = UDim2.fromOffset(sz, sz)
+				slot.stroke.Color = item.color
+				slot.box.Visible = true
+
+				slot.lbl.Position = UDim2.fromOffset(pC.X, pC.Y - sz * 0.5 - 3)
+				slot.lbl.TextColor3 = item.color
+				slot.lbl.Text = item.text
+				slot.lbl.Visible = true
+			else
+				slot.box.Visible = false
+				slot.lbl.Visible = false
+			end
+		else
+			slot.box.Visible = false
+			slot.lbl.Visible = false
+		end
+	end
+end
+
+----------------------------------------------------------------------------
+-- TUNER ACTIONS
+----------------------------------------------------------------------------
+local function targetTierIndices()
+	if selectedTier == "All" then
+		local out = {}
+		for i = 1, #WEAPONS do
+			out[i] = i
+		end
+		return out
+	end
+	local idx = tonumber(selectedTier)
+	return (idx and WEAPONS[idx]) and { idx } or {}
+end
+
+local function applyWeapons(fr, dmg, forceAll)
+	local indices
+	if forceAll then
+		indices = {}
+		for i = 1, #WEAPONS do
+			indices[i] = i
+		end
+	else
+		indices = targetTierIndices()
+	end
+	if #indices == 0 then
+		return false
+	end
+	for _, i in ipairs(indices) do
+		if table.isfrozen(WEAPONS[i]) then
+			report("frozen", "Weapon settings are read-only")
+			return false
+		end
+	end
+	for _, i in ipairs(indices) do
+		WEAPONS[i].fireRate = fr
+		WEAPONS[i].damage = dmg
+	end
+	updateDpsPreview()
+	return true
+end
+
+local function note(text, col)
+	tunerNote.Text = text
+	tunerNote.TextColor3 = col or THEME.good
+end
+
+local function scopeLabel()
+	return selectedTier == "All" and "all tiers" or ("tier " .. selectedTier)
+end
+
+trackConn(applyBtn.Activated:Connect(function()
+	local fr, dmg = fireRateSlider.get(), damageSlider.get()
+	if applyWeapons(fr, dmg, false) then
+		local m = "Applied " .. shortStat(fr, MAX_RATE) .. " / " .. shortStat(dmg, MAX_DAMAGE) .. " to " .. scopeLabel()
+		note(m, THEME.good)
+		pushLog(m)
+	end
+end))
+
+local function preset(damage, all)
+	fireRateSlider.set(MAX_RATE, false)
+	damageSlider.set(damage, false)
+	if applyWeapons(MAX_RATE, damage, all) then
+		local msg = (damage == MAX_DAMAGE and "MAX" or "High")
+			.. " applied to "
+			.. (all and "all tiers" or scopeLabel())
+		note(msg, THEME.good)
+		pushLog(msg)
+	end
+end
+trackConn(maxBtn.Activated:Connect(function()
+	preset(MAX_DAMAGE, false)
+end))
+trackConn(highBtn.Activated:Connect(function()
+	preset(HIGH_DAMAGE, false)
+end))
+trackConn(resetBtn.Activated:Connect(function()
+	for _, i in ipairs(targetTierIndices()) do
+		if table.isfrozen(WEAPONS[i]) then
+			report("frozen", "Weapon settings are read-only")
+			return
+		end
+	end
+	for _, i in ipairs(targetTierIndices()) do
+		local def = DEFAULTS[i]
+		if def then
+			WEAPONS[i].fireRate = def.fireRate
+			WEAPONS[i].damage = def.damage
+		end
+	end
+	local showIdx = tonumber(selectedTier) or getBaseWeaponTier()
+	if DEFAULTS[showIdx] then
+		fireRateSlider.set(DEFAULTS[showIdx].fireRate, false)
+		damageSlider.set(DEFAULTS[showIdx].damage, false)
+	end
+	updateDpsPreview()
+	local m = "Reset " .. scopeLabel() .. " to defaults"
+	note(m, THEME.subtext)
+	pushLog(m)
+end))
+
+----------------------------------------------------------------------------
+-- BOT STATUS
+----------------------------------------------------------------------------
+local function setBadge(code, reason)
+	local col = BADGE_COLORS[code] or THEME.subtext
+	if headerBadge.Text ~= code then
+		headerBadge.Text = code
+		headerBadge.TextColor3 = col
+		headerBadgeStroke.Color = col
+		titleDot.BackgroundColor3 = col
+		statePill.Text = code
+		statePill.TextColor3 = col
+		statePill.BackgroundColor3 = col
+		heroStroke.Color = col
+	end
+	if statusReason.Text ~= reason then
+		statusReason.Text = reason
+	end
+end
+
+----------------------------------------------------------------------------
+-- SMART STEERING BRAIN (Red-Gate Avoidance + Gem Priority)
+----------------------------------------------------------------------------
+local track = {
+	propHp = setmetatable({}, { __mode = "k" }),
+	gateInfo = setmetatable({}, { __mode = "k" }),
+	lastTravel = nil,
+	lastSquadX = nil,
+	lastT = 0,
+	fwdSpeed = CONST.DEFAULT_FWD_SPEED,
+	fwdMeasured = false,
+	latSpeed = CONST.DEFAULT_LAT_SPEED,
+	latMeasured = false,
+	committedGate = nil,
+	committedProp = nil,
+	runs = 0,
+	sessionCoinsEarned = 0,
+	lastSeenCoins = nil,
+	lastUiRefresh = 0,
+	lastLevel = nil,
+}
+
+local function entryPos(e)
+	if typeof(e.pos) == "Vector3" then
+		return e.pos
+	end
+	local model = e.anim and e.anim.model
+	if model then
+		local ok, pv = pcall(model.GetPivot, model)
+		if ok and typeof(pv) == "CFrame" then
+			return pv.Position
+		end
+	end
+	if type(e.x) == "number" then
+		return Vector3.new(e.x, 0, type(e.z) == "number" and e.z or 0)
+	end
+	return nil
+end
+
+local function inspectSquad()
+	local x = runner.squadX
+	local xs = {}
+	local front, half = -math.huge, 0.5
+	for _, s in ipairs(runner.soldiers) do
+		if s.alive ~= false and not s.dead and typeof(s.curPos) == "Vector3" then
+			table.insert(xs, s.curPos.X)
+			half = math.max(half, math.abs(s.curPos.X - x))
+			front = math.max(front, s.curPos.Z)
+		end
+	end
+	if #xs == 0 then
+		return nil
+	end
+	if finite(runner.cachedMaxSlotZ) then
+		front = runner.cachedMaxSlotZ + 0.3 * SCALE
+	end
+	local w = WEAPONS[getBaseWeaponTier()]
+	local fr, dm = getProfileLevels()
+	local speed = (w.muzzleSpeed or 18) * SCALE
+	local focus = GameConfig.FOCUS_DISTANCE
+	local life = focus / math.max(1, speed / SCALE) + (GameConfig.PROJECTILE_EXTRA_LIFE or 2)
+	local range = math.max(1, math.min((focus - 0.5) * SCALE - front, speed * life))
+	local shots = effectiveRate(w.fireRate, fr)
+	local damage = w.damage * UpgradeMath.GetDamageMultiplier(dm)
+	local n = GameConfig.USE_ALL_FOLLOWERS == false and (runner.soldierCount or #xs) or #xs
+	return {
+		squadX = x,
+		front = front,
+		count = #xs,
+		halfW = math.min(half, 5.5),
+		xs = xs,
+		totalDps = n * shots * damage,
+		gateDps = n * shots * math.floor(damage * (w.gateHitMul or 1)),
+		shots = shots,
+		muzzleSpeed = speed,
+		range = range,
+	}
+end
+
+local function updateMotion(sq, now)
+	local travel = runner.traveledM * SCALE
+	local dt = now - track.lastT
+	if track.lastTravel ~= nil and dt < 0.02 then
+		return
+	end
+	if track.lastTravel ~= nil and dt < 0.5 then
+		local vz = (travel - track.lastTravel) / dt
+		if vz > 0.05 and vz < 120 then
+			track.fwdSpeed = track.fwdMeasured and track.fwdSpeed * 0.8 + vz * 0.2 or vz
+			track.fwdMeasured = true
+		end
+		local dx = math.abs(sq.squadX - track.lastSquadX)
+		if math.abs(runner.targetX - sq.squadX) > 0.6 and dx > 0.02 then
+			local vx = math.clamp(dx / dt, 8, 100)
+			track.latSpeed = track.latMeasured and track.latSpeed * 0.82 + vx * 0.18 or vx
+			track.latMeasured = true
+		end
+	end
+	track.lastTravel, track.lastSquadX, track.lastT = travel, sq.squadX, now
+end
+
+local function overlapFrac(centerX, targetX, halfW, sq)
+	local padW = halfW + CONST.SOLDIER_HIT_PAD
+	if sq.count > 0 then
+		local shift, hits = centerX - sq.squadX, 0
+		for _, sx in ipairs(sq.xs) do
+			if math.abs((sx + shift) - targetX) <= padW then
+				hits += 1
+			end
+		end
+		return hits / sq.count
+	end
+	if sq.halfW <= 0.3 then
+		return math.abs(centerX - targetX) <= padW and 1 or 0
+	end
+	local ov = math.max(0, math.min(centerX + sq.halfW, targetX + padW) - math.max(centerX - sq.halfW, targetX - padW))
+	return math.clamp((ov / (2 * sq.halfW)) * 1.15, 0, 1)
+end
+
+local function propFrontZ(p)
+	return (p.z or 0) - (type(p.halfZ) == "number" and p.halfZ or CONST.DEFAULT_HALF_Z)
+end
+
+local function propHalfW(p)
+	return type(p.halfW) == "number" and p.halfW or CONST.DEFAULT_HALF_W
+end
+
+local function hasGemDrop(p)
+	if type(p) ~= "table" then
+		return false
+	end
+	if
+		(p.gem ~= nil and p.gem ~= false and p.gem ~= 0)
+		or (type(p.gems) == "number" and p.gems > 0)
+		or (p.diamond ~= nil and p.diamond ~= false and p.diamond ~= 0)
+		or (type(p.diamonds) == "number" and p.diamonds > 0)
+	then
+		return true
+	end
+	local kind = type(p.kind) == "string" and string.lower(p.kind) or ""
+	return string.find(kind, "gem", 1, true) ~= nil or string.find(kind, "diamond", 1, true) ~= nil
+end
+
+local function isLoot(p)
+	return hasGemDrop(p)
+		or (p.wpn ~= nil and p.wpn ~= false)
+		or (type(p.soldiers) == "number" and p.soldiers > 0)
+		or (p.coin == true or (type(p.coin) == "number" and p.coin > 0))
+end
+
+local function lootPrio(p)
+	if hasGemDrop(p) then
+		return 4
+	end
+	if p.wpn ~= nil and p.wpn ~= false then
+		return 3
+	end
+	if type(p.soldiers) == "number" and p.soldiers > 0 then
+		return 2
+	end
+	if p.coin == true or (type(p.coin) == "number" and p.coin > 0) then
+		return 1
+	end
+	return 0
+end
+
+local function updatePropTracks(front, now)
+	for _, p in ipairs(runner.props or {}) do
+		if p.alive ~= false and p.visibleInWorld ~= false and type(p.z) == "number" then
+			local fz = propFrontZ(p)
+			if fz >= front - 2 and fz <= front + config.lookahead then
+				local hp = tonumber(p.hp) or 0
+				local info = track.propHp[p]
+				if info then
+					local dt = now - info.lastT
+					if dt >= 0.12 then
+						local dhp = info.lastHp - hp
+						if dhp > 0 then
+							local r = dhp / dt
+							info.rate = info.rate and (info.rate * 0.55 + r * 0.45) or r
+							info.samples += 1
+						end
+						info.lastHp, info.lastT = hp, now
+					end
+				else
+					track.propHp[p] = { lastHp = hp, lastT = now, rate = nil, samples = 0 }
+				end
+			else
+				track.propHp[p] = nil
+			end
+		else
+			track.propHp[p] = nil
+		end
+	end
+end
+
+local function updateGateTracks(front, now)
+	for _, g in ipairs(runner.gates or {}) do
+		if g.visibleInWorld ~= false and type(g.z) == "number" and type(g.x) == "number" then
+			if g.z >= front - 2 and g.z <= front + config.lookahead then
+				local val, hp = tonumber(g.value) or 0, tonumber(g.gateHp) or 0
+				local info = track.gateInfo[g]
+				if info then
+					if hp > info.maxSeenHp then
+						info.maxSeenHp = hp
+					end
+					local dt = now - info.lastT
+					if dt >= 0.18 then
+						local dv = val - info.lastVal
+						if dv > 0 then
+							local r = dv / dt
+							info.rate = info.rate and (info.rate * 0.55 + r * 0.45) or r
+							info.samples += 1
+						end
+						info.lastVal, info.lastT = val, now
+					end
+				else
+					track.gateInfo[g] = { lastVal = val, lastT = now, rate = nil, samples = 0, maxSeenHp = hp }
+				end
+			else
+				track.gateInfo[g] = nil
+			end
+		end
+	end
+end
+
+local function shootWindow(dist, xDelta, sq)
+	local vz = math.max(track.fwdSpeed, 1.5)
+	local waitForRange = math.max(0, (dist - sq.range) / vz)
+	local align = math.abs(xDelta) / math.max(track.latSpeed, 6)
+	local start = math.max(waitForRange, align)
+	local flight = math.max(0, dist - start * vz) / (vz + sq.muzzleSpeed)
+	return math.max(0, dist / vz - start - flight), start + flight
+end
+
+local function estimatePropBreak(p, sq)
+	local hp = tonumber(p.hp) or 0
+	if hp <= 0 then
+		return 0, true, 0
+	end
+	local dist = math.max(0, propFrontZ(p) - sq.front)
+	local tShoot = shootWindow(dist, (p.x or 0) - sq.squadX, sq)
+	local theoryDps = sq.totalDps * math.max(overlapFrac(p.x or 0, p.x or 0, propHalfW(p), sq), 0.2)
+	local info = track.propHp[p]
+	local dps: number = theoryDps
+	if info and info.rate and info.rate > 0 then
+		local w = info.samples >= 2 and 0.75 or 0.5
+		dps = info.rate * w + theoryDps * (1 - w)
+	end
+	dps = math.max(dps, 1e-3)
+	local tBreak = hp / dps
+	return tBreak, (tBreak <= tShoot * 0.90), math.max(0, hp - dps * tShoot)
+end
+
+local function groupGateRows(front, lookahead)
+	local ahead = {}
+	for _, g in ipairs(runner.gates or {}) do
+		if
+			g.visibleInWorld ~= false
+			and type(g.z) == "number"
+			and type(g.x) == "number"
+			and g.z >= front - 2
+			and g.z <= front + lookahead
+		then
+			table.insert(ahead, g)
+		end
+	end
+	if #ahead == 0 then
+		return {}
+	end
+	local rows, byPair, noPair = {}, {}, {}
+	for _, g in ipairs(ahead) do
+		if g.pairId ~= nil then
+			local grp = byPair[g.pairId]
+			if not grp then
+				grp = { z = g.z, gates = {}, hasPair = true }
+				byPair[g.pairId] = grp
+				table.insert(rows, grp)
+			end
+			table.insert(grp.gates, g)
+			if g.z < grp.z then
+				grp.z = g.z
+			end
+		else
+			table.insert(noPair, g)
+		end
+	end
+	table.sort(noPair, function(a, b)
+		return a.z < b.z
+	end)
+	for _, g in ipairs(noPair) do
+		local placed = false
+		for _, grp in ipairs(rows) do
+			if not grp.hasPair and math.abs(g.z - grp.z) <= 4.0 then
+				table.insert(grp.gates, g)
+				if g.z < grp.z then
+					grp.z = g.z
+				end
+				placed = true
+				break
+			end
+		end
+		if not placed then
+			table.insert(rows, { z = g.z, gates = { g }, hasPair = false })
+		end
+	end
+	table.sort(rows, function(a, b)
+		return a.z < b.z
+	end)
+	return rows
+end
+
+local function nextBand(g, value)
+	local best, bestGap = nil, math.huge
+	for _, band in ipairs(g.cfgs or {}) do
+		local gap = math.max(0, math.min(band[1], band[2]) - value, value - math.max(band[1], band[2]))
+		if gap < bestGap then
+			best, bestGap = band, gap
+		end
+		if gap == 0 then
+			break
+		end
+	end
+	local resistance = (runner.gateResistance or 1) * (value < 0 and (UpgradeMath.BASE_RESISTANCE or 1) or 1)
+	return math.max(0, best and best[3] or 0.1), math.max(1, best and best[4] or 1) * resistance
+end
+
+local function projectGate(g, sq)
+	local val = tonumber(g.value) or 0
+	local limit = (g.maxV or 0) > 0 and g.maxV or math.huge
+	if g.kind == "fixed" or val >= limit or sq.gateDps <= 0 or not finite(g.gateHp) then
+		return val, 0
+	end
+	local delta = g.kind == "multi" and (g.inc or 1) or 1
+	local available = math.huge
+	if g.splitSides and g.kind ~= "multi" then
+		available = 0
+		for _, other in ipairs(g.splitSides) do
+			if other ~= g then
+				available += math.max(0, (other.segments or 0) - (other.minSeg or 0))
+			end
+		end
+		if val < 0 then
+			delta = -1
+		end
+	end
+	local window, first = shootWindow(math.max(0, g.z - sq.front - 1.1 - 0.5 * SCALE), g.x - sq.squadX, sq)
+	window -= math.max(0, (g.hitCd or 0) - first)
+	local dps = sq.gateDps * overlapFrac(g.x, g.x, g.halfW or CONST.DEFAULT_GATE_HALF_W, sq)
+	if dps <= 0 or delta == 0 then
+		return val, 0
+	end
+	local hp, v = g.gateHp, val
+	local info = track.gateInfo[g]
+	local usefulTime = math.max(0, window)
+	for _ = 1, math.min(available, 128) do
+		if (g.splitSides and math.abs(v) or v) >= limit then
+			break
+		end
+		local hitTime = math.max(hp / dps, 1 / sq.shots)
+		if window < hitTime then
+			break
+		end
+		v = math.clamp(math.round((v + delta) * 100) / 100, -limit, limit)
+		local cd
+		cd, hp = nextBand(g, v)
+		window -= hitTime + cd
+	end
+	if info and info.rate and info.samples >= 2 and v > val then
+		v = math.min(v, val + math.max(delta, info.rate * usefulTime * 1.2))
+	end
+	return v, math.max(0, v - val)
+end
+
+local function gateGain(g, value, sq)
+	if g.isMulti or g.kind == "multi" then
+		return math.round((value - 1) * (runner.soldierCount or sq.count))
+	end
+	return math.floor(value)
+end
+
+local function gateHalfW(g)
+	return (type(g.halfW) == "number" and g.halfW > 0) and g.halfW or CONST.DEFAULT_GATE_HALF_W
+end
+
+local function isNegativeGate(g, value)
+	if g.isMulti or g.kind == "multi" then
+		return value < 1
+	end
+	return value < 0
+end
+
+local function minClearance(x, blockers, squadHalfW)
+	local clr = math.huge
+	for _, p in ipairs(blockers) do
+		clr = math.min(clr, math.abs(x - (p.x or 0)) - propHalfW(p) - squadHalfW)
+	end
+	return clr
+end
+
+local function minRedClearance(x, redGates, padW)
+	local clr = math.huge
+	for _, g in ipairs(redGates) do
+		clr = math.min(clr, math.abs(x - g.x) - gateHalfW(g) - padW)
+	end
+	return clr
+end
+
+local function searchBestLane(desiredX, lo, hi, blockers, sq, redGates, redPad)
+	local bestX, bestScore, x = nil, -math.huge, lo
+	while x <= hi + 1e-4 do
+		local cx = math.min(x, hi)
+		local clr = minClearance(cx, blockers, sq.halfW)
+		if redGates and #redGates > 0 then
+			clr = math.min(clr, minRedClearance(cx, redGates, redPad or sq.halfW))
+		end
+		if clr >= CONST.SAFE_CLEARANCE then
+			local sc = -math.abs(cx - desiredX) - math.abs(cx - sq.squadX) * 0.05 + math.min(clr, 2.5) * 0.35
+			if sc > bestScore then
+				bestScore, bestX = sc, cx
+			end
+		end
+		x += CONST.LANE_STEP
+	end
+	return bestX
+end
+
+local function applySafetyFilter(desiredX, blockers, breakables, sq, maxRange, corrLo, corrHi, redGates, fallbackRedGate)
+	local clamped = math.clamp(desiredX, -maxRange, maxRange)
+	local hasProps = #blockers > 0
+	local hasRed = redGates and #redGates > 0
+	local propOk = (not hasProps) or minClearance(clamped, blockers, sq.halfW) >= CONST.SAFE_CLEARANCE
+	local redOk = (not hasRed) or minRedClearance(clamped, redGates, sq.halfW) >= CONST.SAFE_CLEARANCE
+	if propOk and redOk then
+		return clamped, false, nil
+	end
+	local lo = corrLo and math.max(-maxRange, corrLo) or -maxRange
+	local hi = corrHi and math.min(maxRange, corrHi) or maxRange
+	local function dodgeReason()
+		if not propOk and hasProps then
+			return "Dodging obstacle"
+		end
+		if not redOk and hasRed then
+			return "Avoiding red gate"
+		end
+		return "Dodging obstacle"
+	end
+	if lo <= hi then
+		local bx = searchBestLane(clamped, lo, hi, blockers, sq, redGates, sq.halfW)
+		if bx then
+			return bx, true, dodgeReason()
+		end
+		if hasRed and (corrLo or corrHi) then
+			local bxCenter = searchBestLane(clamped, lo, hi, blockers, sq, redGates, 0)
+			if bxCenter then
+				return bxCenter, true, dodgeReason()
+			end
+		end
+	end
+	local bxFull = searchBestLane(clamped, -maxRange, maxRange, blockers, sq, redGates, sq.halfW)
+	if bxFull then
+		return bxFull, true, dodgeReason() .. " (wide lane)"
+	end
+	if hasRed then
+		local bxCenter = searchBestLane(clamped, -maxRange, maxRange, blockers, sq, redGates, 0)
+		if bxCenter then
+			return bxCenter, true, "Avoiding red gate (tight lane)"
+		end
+	end
+
+	local nearZ = math.huge
+	for _, p in ipairs(blockers) do
+		nearZ = math.min(nearZ, propFrontZ(p))
+	end
+	local nearRedZ = math.huge
+	if hasRed then
+		for _, g in ipairs(redGates) do
+			nearRedZ = math.min(nearRedZ, g.z)
+		end
+	end
+	if hasProps then
+		local bestHole, bestT = nil, math.huge
+		for _, item in ipairs(breakables) do
+			if math.abs(item.fz - nearZ) <= 8 and item.tBreak < bestT then
+				if not hasRed or minRedClearance(item.prop.x or 0, redGates, 0) >= CONST.SAFE_CLEARANCE then
+					bestT, bestHole = item.tBreak, item.prop
+				end
+			end
+		end
+		if not bestHole then
+			for _, item in ipairs(breakables) do
+				if math.abs(item.fz - nearZ) <= 8 and item.tBreak < bestT then
+					bestT, bestHole = item.tBreak, item.prop
+				end
+			end
+		end
+		if bestHole then
+			return math.clamp(bestHole.x or 0, -maxRange, maxRange),
+				true,
+				string.format("Punching through %s (hp %d)", bestHole.kind or "prop", math.floor(bestHole.hp or 0))
+		end
+	end
+
+	if hasProps and (not hasRed or nearZ < nearRedZ - 6) then
+		local bxProp = searchBestLane(clamped, -maxRange, maxRange, blockers, sq)
+		if bxProp then
+			return bxProp, true, "Dodging obstacle (wide lane)"
+		end
+	end
+
+	if hasRed and fallbackRedGate then
+		local fg = fallbackRedGate.gate
+		local targetX = math.clamp(fg.x, -maxRange, maxRange)
+		if not hasProps or minClearance(targetX, blockers, sq.halfW) >= CONST.SAFE_CLEARANCE then
+			return targetX, true, string.format("Forced red gate (%+.2f)", fallbackRedGate.val)
+		end
+		local bxProp = searchBestLane(targetX, -maxRange, maxRange, blockers, sq)
+		if bxProp then
+			return bxProp, true, "Dodging obstacle"
+		end
+	end
+
+	local weakest, bestRem = nil, math.huge
+	for _, p in ipairs(blockers) do
+		local _, _, rem = estimatePropBreak(p, sq)
+		if rem < bestRem then
+			bestRem, weakest = rem, p
+		end
+	end
+	if weakest then
+		return math.clamp(weakest.x or 0, -maxRange, maxRange),
+			true,
+			string.format("Forced %s (hp %d)", weakest.kind or "wall", math.floor(weakest.hp or 0))
+	end
+	return clamped, false, nil
+end
+
+local function pickEnemyCluster(sq, front, maxDist)
+	local live = {}
+	for _, e in ipairs(runner.enemies or {}) do
+		if e.alive ~= false and (type(e.hp) ~= "number" or e.hp > 0) then
+			local pos = entryPos(e)
+			if pos and pos.Z >= front - 1 and pos.Z <= front + maxDist then
+				table.insert(live, { x = pos.X, z = pos.Z })
+			end
+		end
+	end
+	if #live == 0 then
+		return nil, 0
+	end
+	local best, bestScore, bestCnt, width = nil, -math.huge, 0, sq.halfW + 2.0
+	for idx = 1, #live, math.max(1, math.ceil(#live / 48)) do
+		local e = live[idx]
+		local cnt = 0
+		for _, o in ipairs(live) do
+			if math.abs(o.x - e.x) <= width and math.abs(o.z - e.z) <= 12 then
+				cnt += 1
+			end
+		end
+		local sc = cnt * 3.0 - math.max(0, e.z - front) * 0.08 - math.abs(e.x - sq.squadX) * 0.12
+		if sc > bestScore then
+			bestScore, best, bestCnt = sc, e, cnt
+		end
+	end
+	return best, bestCnt
+end
+
+local function pickBoss(front, lookahead)
+	local best, bestZ = nil, nil
+	for _, b in ipairs(runner.bosses or {}) do
+		if b.alive ~= false and (type(b.hp) ~= "number" or b.hp > 0) then
+			local pos = entryPos(b)
+			if pos and pos.Z >= front - 3 and pos.Z <= front + lookahead and (bestZ == nil or pos.Z < bestZ) then
+				local rad = (type(b.spec) == "table" and type(b.spec.radius) == "number") and b.spec.radius or 2.5
+				best = { x = pos.X, z = pos.Z, hp = tonumber(b.hp) or 0, endGame = b.endGame == true, radius = rad }
+				bestZ = pos.Z
+			end
+		end
+	end
+	return best
+end
+
+local function detourReachable(x, gateX, sq, tRow)
+	local vX = math.max(track.latSpeed, 6)
+	return (math.abs(x - sq.squadX) + math.abs(gateX - x)) / vX <= math.max(0, tRow - 0.30)
+end
+
+local function laneTarget(sq)
+	local best, score = nil, -math.huge
+	for _, drop in ipairs(runner.releasedRewards or {}) do
+		if
+			not drop.collected
+			and finite(drop.z)
+			and finite(drop.x)
+			and drop.z >= sq.front - 2
+			and drop.z <= sq.front + sq.range
+			and (gateGain(drop, drop.value or 0, sq) > 0 or hasGemDrop(drop))
+		then
+			local sc = (hasGemDrop(drop) and 250 or 200) - drop.z
+			if sc > score then
+				best, score = {
+					x = drop.x,
+					z = drop.z,
+					reason = hasGemDrop(drop) and "Collecting released gem reward" or "Collecting released reward",
+				}, sc
+			end
+		end
+	end
+	for _, lane in ipairs(runner.rewardLanes or {}) do
+		local s = lane.stages[lane.activeIdx]
+		if s and s.alive and finite(lane.x) and finite(s.localZ) then
+			local z = 12 * SCALE - (lane.curOffsetZ or 0) + s.localZ
+			local sc = lootPrio(s) * 5 - math.abs(lane.x - sq.squadX) * 0.2
+			if z >= sq.front and z <= sq.front + sq.range + 4 and sc > score then
+				best, score = { x = lane.x, z = z, reason = "Shooting " .. tostring(s.kind or "reward lane") }, sc
+			end
+		end
+	end
+	return best
+end
+
+local function decideSteering(sq, maxRange)
+	local front, look = sq.front, config.lookahead
+	local vZ, vX = math.max(track.fwdSpeed, 1.5), math.max(track.latSpeed, 6)
+	if track.committedProp and (track.committedProp.alive == false or propFrontZ(track.committedProp) < front - 2) then
+		track.committedProp = nil
+	end
+
+	-- 1) Classify active props
+	local breakables, blockers, imminent = {}, {}, {}
+	local immHorizon = math.max(38, vZ * 1.65)
+	for _, p in ipairs(runner.props or {}) do
+		if p.alive ~= false and p.visibleInWorld ~= false and type(p.z) == "number" and (tonumber(p.hp) or 0) > 0 then
+			local fz = propFrontZ(p)
+			if fz >= front - 2 and fz <= front + look then
+				local tBrk, canBrk = estimatePropBreak(p, sq)
+				if canBrk then
+					table.insert(breakables, { prop = p, fz = fz, tBreak = tBrk })
+				else
+					table.insert(blockers, p)
+					if (fz - front) <= immHorizon then
+						table.insert(imminent, p)
+					end
+				end
+			end
+		end
+	end
+
+	-- 2) Best gate row (with red-gate avoidance + row-2 synergy)
+	local rows = groupGateRows(front, look)
+	local bestGate, corrLo, corrHi, gateRowT = nil, nil, nil, math.huge
+	local imminentRedGates, fallbackRedGate = {}, nil
+	local vizGates = config.hackerView and {} or nil
+
+	if #rows > 0 then
+		local row1 = rows[1]
+		gateRowT = math.max(0, (row1.z - front - 1.1 - 0.5 * SCALE) / vZ)
+
+		local row2BestX = nil
+		if #rows >= 2 and (rows[2].z - row1.z) <= 32 then
+			local br2 = 0
+			for _, g2 in ipairs(rows[2].gates) do
+				local p2 = projectGate(g2, sq)
+				local g2Gain = gateGain(g2, p2, sq)
+				if not isNegativeGate(g2, p2) and g2Gain > br2 then
+					br2, row2BestX = g2Gain, g2.x
+				end
+				if vizGates and #vizGates < 6 then
+					local val2 = tonumber(g2.value) or 0
+					local isRed2 = isNegativeGate(g2, p2) or g2Gain < 0
+					table.insert(vizGates, {
+						x = g2.x,
+						z = g2.z,
+						hw = gateHalfW(g2),
+						gain = g2Gain,
+						isRed = isRed2,
+						text = isRed2 and string.format("R2 RED %+.1f", val2) or string.format("R2 %+.1f->%+.1f", val2, p2),
+					})
+				end
+			end
+		end
+
+		local maxDx = vX * gateRowT * 0.90 + 0.4
+		local postBlks = {}
+		for _, p in ipairs(blockers) do
+			local fz = propFrontZ(p)
+			if fz > row1.z - 1 and fz <= row1.z + 24 then
+				table.insert(postBlks, p)
+			end
+		end
+
+		local evals = {}
+		local anyGoodReach = false
+		for _, g in ipairs(row1.gates) do
+			local hw = gateHalfW(g)
+			local shw = math.max(0.25, hw - math.min(sq.halfW * 0.35, hw * 0.45))
+			local reach = (sq.squadX - maxDx <= g.x + shw and sq.squadX + maxDx >= g.x - shw)
+			local val = tonumber(g.value) or 0
+			local proj, growth = projectGate(g, sq)
+			local gain = gateGain(g, proj, sq)
+			local isRed = isNegativeGate(g, proj) or gain < 0 or (isNegativeGate(g, val) and gain <= 0)
+			if not isRed and (gain > 0 or growth > 0) and reach then
+				anyGoodReach = true
+			end
+			if isRed and g.z - front <= immHorizon then
+				table.insert(imminentRedGates, g)
+			end
+			if vizGates and #vizGates < 6 then
+				table.insert(vizGates, 1, {
+					x = g.x,
+					z = g.z,
+					hw = hw,
+					gain = gain,
+					isRed = isRed,
+					text = isRed and string.format("RED %+.1f [AVOID]", proj)
+						or (gain > 0 and string.format("GREEN %+.1f->%+.1f", val, proj) or string.format("MID %+.1f", val)),
+				})
+			end
+			table.insert(evals, {
+				gate = g,
+				val = val,
+				proj = proj,
+				growth = growth,
+				gain = gain,
+				shw = shw,
+				reach = reach,
+				isRed = isRed,
+			})
+		end
+
+		local bestSc, bestRedSc = -math.huge, -math.huge
+		for _, ev in ipairs(evals) do
+			local g = ev.gate
+			if not ev.isRed and (ev.gain > 0 or ev.growth > 0) then
+				local sc = ev.gain + (ev.growth > 0 and 0.15 or 0) + (track.committedGate == g and 0.65 or 0)
+				if not ev.reach and anyGoodReach then
+					sc = -math.huge
+				end
+				if #postBlks > 0 then
+					local okExit = false
+					for _, tx in ipairs({ g.x - ev.shw, g.x, g.x + ev.shw }) do
+						if minClearance(tx, postBlks, sq.halfW) >= CONST.SAFE_CLEARANCE then
+							okExit = true
+							break
+						end
+					end
+					if not okExit then
+						sc -= 6.0
+					end
+				end
+				if row2BestX then
+					sc -= math.abs(g.x - row2BestX) * 0.08
+				end
+				if sc > bestSc then
+					bestSc = sc
+					bestGate = { gate = g, val = ev.val, proj = ev.proj, growth = ev.growth, shw = ev.shw }
+				end
+			elseif ev.isRed then
+				local rSc = ev.gain + (ev.reach and 0 or -1e6)
+				if rSc > bestRedSc then
+					bestRedSc = rSc
+					fallbackRedGate = { gate = g, val = ev.val, proj = ev.proj, gain = ev.gain }
+				end
+			end
+		end
+
+		if bestGate then
+			track.committedGate = bestGate.gate
+			local halfSpan = math.max(0, gateRowT - 0.30) * vX * 0.5
+			local minLeg = math.abs(bestGate.gate.x - sq.squadX) * 0.5
+			if halfSpan >= minLeg then
+				local margin = (halfSpan - minLeg) * 0.85
+				corrLo = math.max(-maxRange, math.min(sq.squadX, bestGate.gate.x) - margin)
+				corrHi = math.min(maxRange, math.max(sq.squadX, bestGate.gate.x) + margin)
+			else
+				corrLo = math.clamp(bestGate.gate.x - bestGate.shw, -maxRange, maxRange)
+				corrHi = math.clamp(bestGate.gate.x + bestGate.shw, -maxRange, maxRange)
+			end
+		else
+			track.committedGate = nil
+		end
+	else
+		track.committedGate = nil
+	end
+
+	-- Populate Hacker View overlay targets when enabled
+	if config.hackerView then
+		local vizBoxes = {}
+		local closeB = pickBoss(front, look)
+		if closeB then
+			table.insert(vizBoxes, {
+				x = closeB.x,
+				z = closeB.z,
+				color = THEME.boss,
+				text = string.format("%sBOSS %s", closeB.endGame and "FINAL " or "", formatCompact(closeB.hp)),
+			})
+		end
+		for _, p in ipairs(imminent) do
+			if #vizBoxes >= 12 then
+				break
+			end
+			table.insert(vizBoxes, {
+				x = p.x or 0,
+				z = p.z or front,
+				color = THEME.bad,
+				text = string.format("WALL %s", formatCompact(p.hp or 0)),
+			})
+		end
+		for _, item in ipairs(breakables) do
+			if #vizBoxes >= 12 then
+				break
+			end
+			local p = item.prop
+			if isLoot(p) then
+				local tag = (hasGemDrop(p) and "GEM")
+					or (p.wpn and "WPN")
+					or (p.soldiers and p.soldiers > 0 and "+SOL")
+					or "COIN"
+				table.insert(vizBoxes, {
+					x = p.x or 0,
+					z = p.z or front,
+					color = hasGemDrop(p) and THEME.gem or THEME.loot,
+					text = string.format("%s %s", tag, formatCompact(p.hp or 0)),
+				})
+			end
+		end
+		controller.viz = { gates = vizGates or {}, boxes = vizBoxes }
+	else
+		controller.viz = nil
+	end
+
+	local function finalize(desiredX, markerZ, badge, reason, blks)
+		local safeX, dodged, dMsg = applySafetyFilter(
+			desiredX,
+			blks or imminent,
+			breakables,
+			sq,
+			maxRange,
+			corrLo,
+			corrHi,
+			imminentRedGates,
+			fallbackRedGate
+		)
+		if dodged then
+			track.committedProp = nil
+			return safeX, markerZ, "DODGE", dMsg or "Dodging obstacle"
+		end
+		return math.clamp(desiredX, -maxRange, maxRange), markerZ, badge, reason
+	end
+
+	local function pickLoot(beforeZ)
+		if not config.targetLoot then
+			return nil
+		end
+		local best, bp, bfz = nil, 0, math.huge
+		for _, item in ipairs(breakables) do
+			local p = item.prop
+			if isLoot(p) and item.fz <= front + sq.range and (not beforeZ or item.fz < beforeZ) then
+				if not bestGate or detourReachable(p.x or 0, bestGate.gate.x, sq, gateRowT) then
+					local pr = lootPrio(p) + (track.committedProp == p and 0.5 or 0)
+					if pr > bp or (pr == bp and item.fz < bfz) then
+						bp, bfz, best = pr, item.fz, p
+					end
+				end
+			end
+		end
+		return best
+	end
+
+	local function pickLaneBreakable(beforeZ, maxDist)
+		local best, bfz = nil, math.huge
+		for _, item in ipairs(breakables) do
+			local p = item.prop
+			if
+				item.fz <= front + maxDist
+				and (not beforeZ or item.fz < beforeZ)
+				and math.abs((p.x or 0) - sq.squadX) <= propHalfW(p) + sq.halfW + 0.6
+			then
+				local bonus = (track.committedProp == p and 2.5 or 0)
+				if item.fz - bonus < bfz then
+					bfz, best = item.fz - bonus, p
+				end
+			end
+		end
+		return best
+	end
+
+	local lane = config.targetLoot and laneTarget(sq)
+	local closeBoss = pickBoss(front, math.min(sq.range, look))
+	if closeBoss and (closeBoss.endGame or closeBoss.z - front <= 20) and (not bestGate or gateRowT > 0.65) then
+		return finalize(closeBoss.x, closeBoss.z, "BOSS", "Shooting boss (" .. formatCompact(closeBoss.hp) .. " HP)")
+	end
+	if lane and (not bestGate or (gateRowT > 1 and detourReachable(lane.x, bestGate.gate.x, sq, gateRowT))) then
+		return finalize(lane.x, lane.z, "LOOT", lane.reason)
+	end
+
+	-- 3) Gate-present decision tree
+	if bestGate then
+		local g = bestGate.gate
+		local distG = math.max(0, g.z - front)
+		local tNeed = math.abs(g.x - sq.squadX) / vX + 0.35
+		local gateUrgent = tNeed >= (distG / vZ)
+		local gatePump = config.earlyGatePump and bestGate.growth > 0 and distG <= sq.range
+
+		local blksBefore = {}
+		for _, p in ipairs(imminent) do
+			if propFrontZ(p) <= g.z + 1.0 then
+				table.insert(blksBefore, p)
+			end
+		end
+
+		if not gateUrgent then
+			local lp = pickLoot(g.z - 2.0)
+			if lp then
+				track.committedProp = lp
+				local kind = (hasGemDrop(lp) and "gems")
+					or (lp.wpn and "weapon")
+					or (lp.soldiers and lp.soldiers > 0 and "soldiers")
+					or "coins"
+				return finalize(
+					lp.x or 0,
+					lp.z,
+					"LOOT",
+					string.format("Breaking %s (%s drop, hp %d)", lp.kind or "prop", kind, math.floor(lp.hp or 0)),
+					blksBefore
+				)
+			end
+			local bp = pickLaneBreakable(g.z - 2.0, 45)
+			if bp then
+				track.committedProp = bp
+				return finalize(
+					bp.x or 0,
+					bp.z,
+					"BREAK",
+					string.format("Breaking %s in lane (hp %d)", bp.kind or "obstacle", math.floor(bp.hp or 0)),
+					blksBefore
+				)
+			end
+		end
+
+		local gain = gateGain(g, bestGate.val, sq)
+		local gBadge = gain > 0 and "GATE" or (gain < 0 and "REDGATE" or "NEUTRAL")
+		local gText = string.format(
+			"Gate %s%+.2f (proj %+.2f)",
+			gain > 0 and "GREEN " or (gain < 0 and "RED " or "MID "),
+			bestGate.val,
+			bestGate.proj
+		)
+
+		if gateUrgent or gatePump then
+			local aimX = g.x
+			if bestGate.growth <= 0 then
+				local postBlks = {}
+				for _, p in ipairs(blockers) do
+					local fz = propFrontZ(p)
+					if fz > g.z - 1 and fz <= g.z + 22 then
+						table.insert(postBlks, p)
+					end
+				end
+				if #postBlks > 0 then
+					local safeAim = searchBestLane(g.x, g.x - bestGate.shw, g.x + bestGate.shw, postBlks, sq)
+					if safeAim then
+						aimX = safeAim
+					end
+				end
+			end
+			return finalize(aimX, g.z, gBadge, gText, blksBefore)
+		end
+
+		local boss = pickBoss(front, look)
+		if boss then
+			local tx = math.clamp(boss.x, corrLo or -maxRange, corrHi or maxRange)
+			return finalize(
+				tx,
+				boss.z,
+				"BOSS",
+				string.format("Focusing BOSS (hp %s) before gate", formatCompact(boss.hp)),
+				blksBefore
+			)
+		end
+		local enemy, eCnt = pickEnemyCluster(sq, front, math.min(sq.range, look))
+		if enemy then
+			local tx = math.clamp(enemy.x, corrLo or -maxRange, corrHi or maxRange)
+			return finalize(
+				tx,
+				enemy.z,
+				"CLUSTER",
+				string.format("Clearing pack (%d enemies) before gate", eCnt),
+				blksBefore
+			)
+		end
+		return finalize(g.x, g.z, gBadge, gText, blksBefore)
+	end
+
+	-- 4) Open track: Loot/Gems -> Lane Breakable -> Boss -> Enemy Cluster -> Cruise
+	local lp = pickLoot(nil)
+	if lp then
+		track.committedProp = lp
+		local kind = (hasGemDrop(lp) and "gems")
+			or (lp.wpn and "weapon")
+			or (lp.soldiers and lp.soldiers > 0 and "soldiers")
+			or "coins"
+		return finalize(
+			lp.x or 0,
+			lp.z,
+			"LOOT",
+			string.format("Breaking %s (%s drop, hp %d)", lp.kind or "prop", kind, math.floor(lp.hp or 0))
+		)
+	end
+	local bp = pickLaneBreakable(nil, 48)
+	if bp then
+		track.committedProp = bp
+		return finalize(
+			bp.x or 0,
+			bp.z,
+			"BREAK",
+			string.format("Breaking %s (hp %d)", bp.kind or "obstacle", math.floor(bp.hp or 0))
+		)
+	end
+	local boss = pickBoss(front, look)
+	if boss then
+		return finalize(
+			boss.x,
+			boss.z,
+			"BOSS",
+			string.format("Targeting %sBOSS (hp %s)", boss.endGame and "FINAL " or "", formatCompact(boss.hp))
+		)
+	end
+	local enemy, eCnt = pickEnemyCluster(sq, front, math.min(sq.range, look))
+	if enemy then
+		return finalize(enemy.x, enemy.z, "CLUSTER", string.format("Targeting enemy pack (%d nearby)", eCnt))
+	end
+	return finalize(sq.squadX, front + 16, "SCAN", "Running • scanning ahead for targets.")
+end
+
+----------------------------------------------------------------------------
+-- RUNNER CAPTURE, HOOKS & BOT TOGGLES
+----------------------------------------------------------------------------
+local C = controller
+reg.owner = C
+
+local function clearDrag()
+	if C.dragLobby and C.dragLobby.drag == C.drag then
+		C.dragLobby.drag = nil
+	end
+	C.dragLobby, C.drag = nil, nil
+end
+
+local function hideMarker()
+	if markerPart then
+		markerPart.Transparency = 1
+	end
+end
+
+local function resetMotion()
+	clearDrag()
+	hideMarker()
+	hideHackerView()
+	track.propHp = setmetatable({}, { __mode = "k" })
+	track.gateInfo = setmetatable({}, { __mode = "k" })
+	track.lastTravel, track.lastSquadX, track.committedGate, track.committedProp = nil, nil, nil, nil
+	track.fwdMeasured, track.latMeasured = false, false
+	track.fwdSpeed, track.latSpeed = CONST.DEFAULT_FWD_SPEED, CONST.DEFAULT_LAT_SPEED
+	C.moveStart, C.aim, C.wipeAt, C.walkStart, C.viz = nil, nil, nil, nil, nil
+end
+
+local function validRunner(r)
+	return type(r) == "table" and type(r.phase) == "string" and finite(r.squadX) and type(r.gates) == "table"
+end
+
+local function capture(r)
+	if not alive or reg.owner ~= C or runner == r then
+		return
+	end
+	if not validRunner(r) then
+		if type(r) == "table" then
+			report("invalid", "Runner needs phase, squadX and gates")
+		end
+		return
+	end
+	resetMotion()
+	runner = r
+	reg.refs.runner = r
+	C.phase, C.observed, C.seq, C.counted, C.lobby, C.ending = nil, nil, nil, false, nil, nil
+	track.lastSeenCoins = nil
+	C.dump = true
+end
+reg.capture = capture
+
+local function captureSafe(r)
+	if reg.capture and r ~= reg.refs.runner then
+		local ok, err = pcall(reg.capture, r)
+		if not ok then
+			warn("[LastWarzone] capture: " .. tostring(err))
+		end
+	end
+end
+
+local function install(engine, key)
+	local orig = engine[key]
+	if type(orig) ~= "function" then
+		return false
+	end
+	local prior = reg.hooks[key]
+	if prior and prior.wrapper == orig then
+		return true
+	end
+	local wrapper
+	if key == "new" then
+		wrapper = function(...)
+			local values = table.pack(orig(...))
+			captureSafe(values[1])
+			return table.unpack(values, 1, values.n)
+		end
+	elseif key == "_step" then
+		wrapper = function(self, ...)
+			captureSafe(self)
+			if alive and reg.owner == C and config.autoDeleteEnemies and self.phase == "running" then
+				clearEnemiesAndMiniBosses()
+			end
+			return orig(self, ...)
+		end
+	else
+		wrapper = function(self, ...)
+			captureSafe(self)
+			return orig(self, ...)
+		end
+	end
+	local ok, err = pcall(function()
+		engine[key] = wrapper
+	end)
+	if not ok then
+		report("hook" .. key, "Hook " .. key .. " failed: " .. tostring(err))
+		return false
+	end
+	reg.hooks[key] = { engine = engine, orig = orig, wrapper = wrapper }
+	return true
+end
+
+local function discover()
+	if runner then
+		return
+	end
+	for _, root in pairs({ reg.refs, C.engine, session }) do
+		if validRunner(root) then
+			capture(root)
+			return
+		end
+		if type(root) == "table" then
+			for _, key in ipairs({
+				"runner",
+				"Runner",
+				"activeRunner",
+				"currentRunner",
+				"instance",
+				"Instance",
+				"singleton",
+			}) do
+				local r = rawget(root, key)
+				if validRunner(r) then
+					capture(r)
+					return
+				end
+			end
+		end
+	end
+end
+
+local function connectEngine()
+	discover()
+	local folder = ReplicatedStorage:WaitForChild("ClientModules", 10)
+	local mod = folder and folder:WaitForChild("RunnerEngine", 10)
+	if not mod then
+		report("engine", "RunnerEngine missing. No hooks installed.")
+		return
+	end
+	local ok, engine = pcall(require, mod)
+	if not alive or reg.owner ~= C then
+		return
+	end
+	if not ok or type(engine) ~= "table" then
+		C.engineError = "RunnerEngine could not load. See Config."
+		report("engine", "No hooks installed: " .. tostring(engine))
+		return
+	end
+	C.engine = engine
+	local names = {}
+	for _, key in ipairs({ "_step", "_emitHud", "new", "LoadProfileAndPrepare", "StartRun", "UpdateProfileInPlace" }) do
+		if install(engine, key) then
+			table.insert(names, key)
+		end
+	end
+	if #names == 0 then
+		report("hooks", "Zero RunnerEngine hooks installed. Checking shared runner.")
+	else
+		pushLog("Listening: " .. table.concat(names, ", "))
+	end
+	discover()
+end
+
+local function enable(on)
+	config.autoplay = on
+	C.phase, C.lobby, C.ending, C.nextTick = nil, nil, nil, 0
+	resetMotion()
+	pushLog(on and "Autoplay ON" or "Autoplay OFF")
+	if on and config.autoMaxOnEnable then
+		preset(MAX_DAMAGE, true)
+	end
+	if not on then
+		setBadge("OFF", "Autoplay is off.")
+	end
+end
+
+-- Bot Tab toggles
+makeToggle(botPage, 178, 27, "Enable Autoplay", config.autoplay, enable)
+makeToggle(botPage, 208, 27, "Collect Free Chest", config.autoChest, function(on)
+	config.autoChest = on
+end)
+makeToggle(botPage, 238, 27, "Auto Delete Enemies + MiniBoss", config.autoDeleteEnemies, function(on)
+	config.autoDeleteEnemies = on
+	pushLog(on and "Auto Delete Enemies ON" or "Auto Delete Enemies OFF")
+end)
+makeToggle(botPage, 268, 27, "FPS Boost (Low Graphics)", config.fpsBoost, function(on)
+	setFpsBoost(on)
+	pushLog(on and "FPS Boost ON" or "FPS Boost OFF (Reverted)")
+end)
+makeToggle(botPage, 298, 27, "Hacker View (Live Overlays)", config.hackerView, function(on)
+	config.hackerView = on
+	if not on then
+		hideHackerView()
+	end
+	pushLog(on and "Hacker View ON" or "Hacker View OFF")
+end)
+local renderToggle = makeToggle(botPage, 328, 27, "3D Render Off (AFK Max FPS)", config.render3dOff, function(on)
+	if not setRender3dOff(on) then
+		return
+	end
+	if on then
+		hideHackerView()
+	end
+	pushLog(on and "3D Render OFF (AFK Max FPS)" or "3D Render ON")
+end)
+
+----------------------------------------------------------------------------
+-- LOBBY, CHEST, UPGRADES & RESULTS
+----------------------------------------------------------------------------
+local function perform(name, fn, verify)
+	if reg.pending or not config.autoplay then
+		return
+	end
+	local job = { name = name, at = os.clock(), runner = runner }
+	reg.pending = job
+	task.spawn(function()
+		local ok, a, b = pcall(fn)
+		if reg.pending ~= job then
+			return
+		end
+		reg.pending = nil
+		if not alive or reg.owner ~= C or runner ~= job.runner then
+			return
+		end
+		if not ok then
+			report(name, name .. " failed: " .. tostring(a), 2)
+		end
+		local checked, err = pcall(verify, ok, a, b)
+		if not checked then
+			report("verify", name .. " check failed: " .. tostring(err))
+		end
+	end)
+end
+
+local function waiting(now)
+	local job = reg.pending
+	if not job then
+		return false
+	end
+	clearDrag()
+	if now - job.at > 10 then
+		report("timeout", job.name .. " has no reply. Check GameClient and server handlers.", 30)
+		setBadge("WAIT", job.name .. " still pending. Check server connection.")
+	else
+		setBadge("WAIT", job.name .. " in progress...")
+	end
+	return true
+end
+
+local function walk(x, z, now, goal)
+	local cam = workspace.CurrentCamera
+	if not cam then
+		return false
+	end
+	local dir = cam.CFrame.LookVector
+	local f = Vector2.new(dir.X, dir.Z)
+	local d = Vector2.new(x - runner.squadX, z - runner.squadZ)
+	if d.Magnitude < 0.25 then
+		clearDrag()
+		return false
+	end
+	d = d.Unit
+	if f.Magnitude > 0.001 then
+		f = f.Unit
+		d = Vector2.new(f.Y * d.X - f.X * d.Y, f.X * d.X + f.Y * d.Y)
+	end
+	if C.dragLobby ~= runner.lobby then
+		clearDrag()
+	end
+	C.dragLobby, C.drag = runner.lobby, d
+	runner.lobby.drag = d
+	if C.goal ~= goal or not C.walkStart then
+		C.goal, C.walkStart = goal, now
+		C.walkX, C.walkZ = runner.squadX, runner.squadZ
+	elseif math.abs(C.walkX - runner.squadX) + math.abs(C.walkZ - runner.squadZ) > 0.75 then
+		C.walkStart, C.walkX, C.walkZ = now, runner.squadX, runner.squadZ
+	elseif now - C.walkStart > 2 then
+		report("walk" .. goal, "No movement toward " .. goal .. ". Check lobby controls.")
+		return false
+	end
+	return true
+end
+
+local function tryChest(now, state)
+	local chest = runner.lobby.chest
+	if not config.autoChest or not chest or hud.walkGoal then
+		return false
+	end
+	local stamp = hud.profile.chestReadyAt
+	if not finite(stamp) then
+		report("chestAt", "Missing profile.chestReadyAt")
+		return false
+	end
+	if
+		workspace:GetServerTimeNow() < stamp
+		or stamp == reg.chestStamp
+		or state.claimedAt == stamp
+		or now < (reg.retryChest or 0)
+	then
+		return false
+	end
+	if type(hud.cb.onChest) ~= "function" then
+		report("chest", "Missing HUD onChest callback")
+		return false
+	end
+	if chest.waiting or chest.elapsed ~= nil then
+		clearDrag()
+		setBadge("CHEST", "Waiting for free chest...")
+		return true
+	end
+	state.chestStart = state.chestStart or now
+	if now - state.chestStart > 7 then
+		report("chestRoute", "Chest unavailable at prompt. Will check again next visit.", 30)
+		return false
+	end
+	if
+		chest.locked or not (chest.openButton and chest.openButton.Visible and chest.prompt and chest.prompt.Enabled)
+	then
+		if not chest.base then
+			report("base", "Chest base missing")
+			return false
+		end
+		local pos = chest.base.Position
+		walk(pos.X, pos.Z, now, "free chest")
+		setBadge("CHEST", "Walking to free chest...")
+		return true
+	end
+	clearDrag()
+	state.claimedAt = stamp
+	local h = hud
+	setBadge("CHEST", "Claiming free chest...")
+	perform("Free chest", function()
+		return h.cb.onChest(stamp)
+	end, function(ok, coins, gems)
+		local nextAt = h.profile and h.profile.chestReadyAt
+		if ok and (finite(nextAt) and nextAt > stamp or finite(coins) and coins > 0 or finite(gems) and gems > 0) then
+			reg.chestStamp = stamp
+			pushLog("Chest collected: +" .. formatCompact(coins) .. " coins, +" .. formatCompact(gems) .. " gems")
+		else
+			reg.retryChest = os.clock() + 30
+			report("claim", "Chest claim unconfirmed. Rechecking on a later visit.")
+		end
+	end)
+	return true
+end
+
+local function cost(p, stat, level)
+	local campaign = p.selectedLevel or p.level or runner.levelNum
+	if stat == "BonusSoldier" then
+		return UpgradeMath.GetSoldierUpgradeCost(level)
+	end
+	if stat == "Revenue" then
+		return p.revenueCost or UpgradeMath.GetRevenueUpgradeCost(level)
+	end
+	local field = stat == "Damage" and "damageCost" or "fireRateCost"
+	return p[field] or UpgradeMath.GetCombatUpgradeCost(campaign, level)
+end
+
+local function chooseUpgrade()
+	local p = hud.profile
+	local best
+	local function candidate(stat, field, limit, benefit)
+		local lv = p[field]
+		if not finite(lv) then
+			report(field, "Missing profile." .. field)
+			return
+		end
+		if lv >= limit or (hud.walkGoal and hud.walkGoal ~= stat) then
+			return
+		end
+		local gems = stat == "BonusSoldier"
+		local wallet = gems and "diamonds" or "coins"
+		if not finite(p[wallet]) then
+			report(wallet, "Missing profile." .. wallet)
+			return
+		end
+		local ok, price = pcall(cost, p, stat, lv)
+		if not ok or not finite(price) or price <= 0 then
+			report("price" .. stat, stat .. " invalid price: " .. tostring(price))
+			return
+		end
+		if price > p[wallet] then
+			return
+		end
+		local card = runner.pads.byId and runner.pads.byId[stat]
+		if card and (card.enabled == false or (not gems and card.gems) or (gems and card.gems ~= price)) then
+			return
+		end
+		local score = benefit / ((1 + lv * UPGRADE_PCT) * price)
+		if not best or score > best.score then
+			best = { stat = stat, field = field, level = lv, score = score, gems = gems and price or 0 }
+		end
+	end
+	if config.autoBuyCore then
+		candidate("Damage", "damageLevel", MAX_DMG_LV, 1)
+		candidate("FireRate", "fireRateLevel", MAX_FR_LV, 1)
+	end
+	if config.autoBuyExtra then
+		candidate("Revenue", "revenueLevel", GameConfig.MAX_REVENUE_LV, 0.9)
+	end
+	if config.autoSoldier and not best then
+		candidate("BonusSoldier", "bonusSoldiers", UpgradeMath.MAX_SQUAD_UPGRADES, 1)
+	end
+	return best
+end
+
+local function tryBuy(now, state)
+	if not (config.autoBuyCore or config.autoBuyExtra or config.autoSoldier) then
+		return false
+	end
+	if type(hud.cb.onBuyUpgrade) ~= "function" then
+		report("buy", "Missing HUD onBuyUpgrade callback")
+		return false
+	end
+	if (config.autoBuyCore or config.autoBuyExtra) and not finite(hud.profile.coins) then
+		report("coins", "Missing profile.coins")
+	end
+	if finite(state.lastCoins) and finite(hud.profile.coins) and hud.profile.coins > state.lastCoins then
+		state.retryAt = 0
+	end
+	state.lastCoins = hud.profile.coins
+	state.started = state.started or now
+	if (now - state.started >= CONST.LOBBY_WAIT_CAP and hud.walkPad ~= "Damage") or now < (state.retryAt or 0) then
+		return false
+	end
+	if state.nextBuy and now < state.nextBuy then
+		if config.waitLobbyBuy then
+			clearDrag()
+			setBadge("BUY", "Checking next upgrade...")
+			return true
+		end
+		return false
+	end
+	local pick = chooseUpgrade()
+	if not pick then
+		return false
+	end
+	clearDrag()
+	local h = hud
+	state.nextBuy = now + CONST.BUY_COOLDOWN
+	setBadge("BUY", "Upgrading " .. pick.stat .. "...")
+	perform("Upgrade " .. pick.stat, function()
+		return h.cb.onBuyUpgrade(pick.stat, pick.gems)
+	end, function(ok)
+		local lv = h.profile and h.profile[pick.field]
+		if ok and finite(lv) and lv > pick.level then
+			pushLog(pick.stat .. " upgraded to " .. lv)
+		else
+			state.retryAt = os.clock() + CONST.BUY_RETRY_BACKOFF
+			if ok then
+				report("denied" .. pick.stat, pick.stat .. " unchanged. Check price or server response.")
+			end
+		end
+	end)
+	return true
+end
+
+local function blocked(message)
+	clearDrag()
+	hideMarker()
+	hideHackerView()
+	setBadge("WAIT", message)
+end
+
+local function missing(key)
+	local msg = "Missing or invalid " .. key
+	report(key, msg, 30)
+	blocked(msg)
+end
+
+local function results(now)
+	hideHackerView()
+	local e = C.ending
+	if not e then
+		e = { at = now, attempts = 0, nextAt = now }
+		C.ending = e
+	end
+	if not hud or not hud.cb then
+		missing("runner.pads.hud.cb")
+		return
+	end
+	if not hud.resultOpen then
+		if now - e.at > 15 then
+			report("stuckEnd", "No results screen. Check ReportRunResult and GameClient.", 30)
+			blocked("Waiting for results from the server.")
+		else
+			setBadge("RETURN", "Run finished. Waiting for results...")
+		end
+		return
+	end
+	local cb = hud.cb.onRetry
+	if type(cb) ~= "function" then
+		missing("hud.cb.onRetry")
+		return
+	end
+	local button = if hud.victoryOpen then hud.nextBtn else hud.failBtn
+	if not button and hud.gui then
+		button = hud.gui:FindFirstChild(hud.victoryOpen and "NextBtn" or "ContinueBtn", true)
+	end
+	if not button then
+		missing("results button")
+		return
+	end
+	if not button.Visible or (hud.resultOverlay and not hud.resultOverlay.Visible) then
+		blocked("Waiting for the results panel to open.")
+		return
+	end
+	if e.button ~= button or e.reported ~= hud.runReported then
+		e.button, e.reported, e.attempts, e.nextAt = button, hud.runReported, 0, now + 0.38
+	end
+	if now < e.nextAt then
+		if e.attempts == 0 then
+			setBadge("RESULT", "Run finished. Preparing to continue...")
+		else
+			setBadge("RETURN", hud.runReported and "Returning to lobby..." or "Waiting for run confirmation...")
+		end
+		return
+	end
+	if e.attempts >= 3 then
+		report("retry", "Continue did not advance the phase after 3 tries. Check GameClient and server.", 60)
+		blocked("Continue stalled after 3 tries. Check Config.")
+		return
+	end
+	local debounce = hud.victoryOpen and 10 or 1
+	local last = button:GetAttribute("LastClickAt")
+	if finite(last) and now - last < debounce then
+		setBadge("RETURN", "Waiting for the previous click...")
+		return
+	end
+	button:SetAttribute("LastClickAt", now)
+	e.attempts += 1
+	e.nextAt = now + math.max(debounce + 0.1, hud.runReported and 4 or 12)
+	pushLog(button.Name .. " requested (" .. e.attempts .. "/3)")
+	setBadge("RETURN", "Returning to lobby...")
+	perform("Continue", cb, function(ok)
+		if not ok and alive and button.Parent then
+			button:SetAttribute("LastClickAt", nil)
+		end
+	end)
+end
+
+local function lobbyStep(now)
+	hideHackerView()
+	if not runner.lobbyVisible then
+		if runner.lobbyVisible == nil and now - C.entered > 8 then
+			missing("runner.lobbyVisible")
+			return
+		end
+		blocked("Waiting for lobby to appear...")
+		return
+	end
+	if type(runner.lobby) ~= "table" or not finite(runner.squadZ) then
+		missing("runner.lobby / squadZ")
+		return
+	end
+	if not hud or not hud.cb or type(hud.profile) ~= "table" then
+		missing("runner.pads.hud.profile / cb")
+		return
+	end
+	if type(runner.canWalk) ~= "function" or type(runner.canStartRun) ~= "function" then
+		missing("canWalk / canStartRun")
+		return
+	end
+	if runner.modalOpen or hud.resultOpen or hud.chestOpen then
+		blocked("Waiting for lobby dialog to close.")
+		return
+	end
+	if
+		runner.lobby.entering
+		or runner.jumpSpeed
+		or (runner.isTyping and runner.isTyping())
+		or not runner.canWalk()
+		or not runner.canStartRun()
+		or runner.pads.pending
+	then
+		blocked("Lobby controls busy. Waiting to start...")
+		return
+	end
+	if not C.lobby or C.lobby.instance ~= runner.lobby then
+		C.lobby = { instance = runner.lobby }
+		if C.ending then
+			pushLog("Return confirmed. Lobby ready.")
+			C.ending = nil
+		end
+	end
+	local state = C.lobby
+	if tryChest(now, state) or tryBuy(now, state) then
+		return
+	end
+	if hud.walkPad == "Damage" and hud.walkGoal == "Damage" then
+		blocked("Tutorial requires Damage. Check coins or enable auto-buy.")
+		return
+	end
+	local outside = math.abs(runner.squadX) > 9
+	local targetZ = outside and math.clamp(runner.squadZ, -36, -10) or 3
+	local moving = walk(0, targetZ, now, "start line")
+	if moving then
+		setBadge("LOBBY", "Walking to the start line...")
+	else
+		setBadge("WAIT", "Start line blocked. Checking lobby movement...")
+	end
+end
+
+local function steer(now)
+	if config.autoDeleteEnemies then
+		clearEnemiesAndMiniBosses()
+	end
+	if runner.finalBossDown then
+		hideMarker()
+		hideHackerView()
+		setBadge("RETURN", "Final boss defeated. Waiting for results...")
+		return
+	end
+	if not finite(runner.soldierCount) then
+		missing("runner.soldierCount")
+		return
+	end
+	if runner.soldierCount <= 0 then
+		if not C.wipeAt then
+			resetMotion()
+			C.wipeAt = now
+			pushLog("Squad wiped. Waiting for results.")
+		end
+		if now - C.wipeAt > 8 then
+			report("wipe", "Engine has not finished the wipe. Check RunnerEngine._finishRun.")
+		end
+		setBadge("WIPE", "Squad wiped. Waiting for results...")
+		return
+	end
+	if runner.modalOpen or runner.paused then
+		hideMarker()
+		hideHackerView()
+		setBadge("PAUSED", "Run paused or dialog open.")
+		return
+	end
+	if not finite(runner.maxRangeStuds) or runner.maxRangeStuds <= 0 then
+		missing("runner.maxRangeStuds")
+		return
+	end
+	if not finite(runner.targetX) then
+		missing("runner.targetX")
+		return
+	end
+	if not finite(runner.traveledM) then
+		missing("runner.traveledM")
+		return
+	end
+	if type(runner.soldiers) ~= "table" then
+		missing("runner.soldiers")
+		return
+	end
+	local sq = inspectSquad()
+	if not sq then
+		missing("soldiers[].curPos")
+		return
+	end
+	if C.aim and math.abs(C.aim - runner.squadX) > 1 then
+		if C.moveStart and math.abs(C.moveX - runner.squadX) < 0.1 then
+			if now - C.moveStart > 1 then
+				report("steer", "targetX set but squadX has not moved. Check input.")
+				C.moveStart, C.aim = nil, nil
+				blocked("Steering unconfirmed. Retrying input.")
+				return
+			end
+		else
+			C.moveStart, C.moveX = now, runner.squadX
+		end
+	else
+		C.moveStart = nil
+	end
+	updateMotion(sq, now)
+	updatePropTracks(sq.front, now)
+	updateGateTracks(sq.front, now)
+	local x, z, badge, reason = decideSteering(sq, runner.maxRangeStuds)
+	if not finite(x) then
+		missing("steering target")
+		return
+	end
+	C.aim = math.clamp(x, -runner.maxRangeStuds, runner.maxRangeStuds)
+	runner.targetX = C.aim
+	setBadge(badge, reason)
+	if config.showMarker and markerPart then
+		markerPart.Color = BADGE_COLORS[badge] or THEME.accent
+		markerPart.Position = Vector3.new(C.aim, 0.9, z or sq.front + 14)
+		markerPart.Transparency = badge == "SCAN" and 1 or 0.25
+	end
+	updateHackerView(sq, C.aim, z or sq.front + 14, badge, reason, track.fwdSpeed, track.latSpeed)
+end
+
+local function refresh(now, phase)
+	if now - track.lastUiRefresh < CONST.UI_REFRESH_INTERVAL then
+		return
+	end
+	track.lastUiRefresh = now
+	local p = hud and hud.profile or runner and runner.profile
+	local coins = p and p.coins
+	if finite(coins) then
+		if track.lastSeenCoins and coins > track.lastSeenCoins then
+			track.sessionCoinsEarned += coins - track.lastSeenCoins
+		end
+		track.lastSeenCoins = coins
+	end
+	local mins = math.max((now - sessionStart) / 60, 0.05)
+	statCoins.Text = string.format(
+		"+%s (%s/m)",
+		formatCompact(track.sessionCoinsEarned),
+		formatCompact(track.sessionCoinsEarned / mins)
+	)
+	statRuns.Text = phase == "running"
+			and track.fwdMeasured
+			and string.format("%d | %.0f st/s", track.runs, track.fwdSpeed)
+		or tostring(track.runs) .. " | --"
+	local count = runner and runner.soldierCount
+	local w = WEAPONS[getBaseWeaponTier()]
+	local fr, dm = getProfileLevels()
+	levelLabel.Text = runner and ("L" .. tostring(runner.levelNum or "?") .. " / " .. tostring(phase)) or "No runner"
+	statSoldiers.Text = finite(count) and tostring(count) or "--"
+	statDps.Text = finite(count) and formatCompact(count * computeSoldierDps(w.fireRate, w.damage, fr, dm)) or "--"
+	if tunerPage.Visible then
+		updateDpsPreview()
+	end
+end
+
+local function heartbeat()
+	if not alive or reg.owner ~= C then
+		return
+	end
+	local now = os.clock()
+	local frameDt = now - hv.lastTick
+	hv.lastTick = now
+	if frameDt > 0 and frameDt < 1 then
+		hv.fps = hv.fps * 0.9 + (1 / frameDt) * 0.1
+	end
+	if now < (C.nextTick or 0) then
+		return
+	end
+	C.nextTick = now + (config.autoplay and 1 / 40 or 0.15)
+	if not runner and now >= (C.nextSearch or 0) then
+		C.nextSearch = now + 1
+		discover()
+	end
+	hud = runner and runner.pads and runner.pads.hud
+	local phase = runner and runner.phase
+	if runner and C.dump then
+		C.dump = false
+		local keys = {}
+		for k in pairs(runner) do
+			table.insert(keys, tostring(k))
+		end
+		table.sort(keys)
+		pushLog("Runner keys: " .. table.concat(keys, ", "))
+	end
+	if runner and finite(runner.levelNum) and runner.levelNum ~= track.lastLevel then
+		if track.lastLevel then
+			pushLog("Level " .. track.lastLevel .. " -> " .. runner.levelNum)
+		end
+		track.lastLevel = runner.levelNum
+	end
+	if phase ~= C.observed then
+		pushLog("Phase " .. tostring(C.observed) .. " -> " .. tostring(phase))
+		C.observed = phase
+		if phase == "running" or phase == "ready" then
+			C.counted = false
+		end
+		if phase == "running" and config.fpsBoost then
+			applyFpsPass()
+		end
+	end
+	refresh(now, phase)
+	if not config.autoplay then
+		hideHackerView()
+		setBadge("OFF", runner and "Autoplay is off." or "Autoplay off. Waiting for runner.")
+		return
+	end
+	if not runner then
+		hideHackerView()
+		if now - sessionStart > 8 then
+			report("norunner", "No runner. Check GameClient startup and RunnerEngine._step.", 30)
+		end
+		blocked(C.engineError or "Waiting for RunnerEngine...")
+		return
+	end
+	if not validRunner(runner) then
+		missing("runner phase / squadX / gates")
+		return
+	end
+	if C.phase ~= phase or C.seq ~= runner.loadSeq then
+		resetMotion()
+		C.phase, C.seq, C.entered, C.lobby = phase, runner.loadSeq, now, nil
+		if phase == "ended" and not C.counted then
+			C.counted = true
+			track.runs += 1
+			local wiped = runner.soldierCount == 0 and " (squad wiped)" or ""
+			pushLog("Run " .. track.runs .. " ended" .. wiped)
+		elseif phase == "running" then
+			C.ending = nil
+		end
+	end
+	if waiting(now) then
+		return
+	end
+	if runner.preparing or (hud and hud.transitionBusy) then
+		clearDrag()
+		hideMarker()
+		hideHackerView()
+		setBadge("RETURN", C.ending and "Returning to lobby..." or "Preparing level...")
+		if now - C.entered > 25 then
+			report("loading", "Transition still busy. Check GameClient level loading.")
+		end
+		return
+	end
+	if
+		hud
+		and (
+			hud.storeOpen
+			or hud.settingModalOpen
+			or hud.adminModalOpen
+			or hud.groupRewardOpen
+			or (hud.store and hud.store.busy)
+		)
+	then
+		blocked("Close the open dialog to resume autoplay.")
+		return
+	end
+	if hud and (phase == "ready" or phase == "ended") and (hud.helpOpen or hud.offerOpen) then
+		if hud.helpOpen and not hud.helpPreviewOnly and hud._closeHelp then
+			hud:_closeHelp()
+		elseif hud.offerOpen and hud.offers and not hud.offers.preview then
+			hud.offers:close()
+		end
+		blocked("Waiting for lobby pop-up to close.")
+		return
+	end
+	if phase == "ended" then
+		results(now)
+		return
+	end
+	if hud and hud.resultOpen then
+		blocked("Waiting for results transition.")
+		return
+	end
+	if phase == "paused" then
+		hideHackerView()
+		setBadge("PAUSED", "Game paused. Resume to continue.")
+		return
+	end
+	if not finite(runner.levelNum) then
+		missing("runner.levelNum")
+		return
+	end
+	if type(runner.profile) ~= "table" then
+		missing("runner.profile")
+		return
+	end
+	if type(runner.modalOpen) ~= "boolean" then
+		missing("runner.modalOpen")
+		return
+	end
+	if phase == "ready" then
+		lobbyStep(now)
+	elseif phase == "running" then
+		if runner.lobbyVisible then
+			blocked("Waiting for the lobby to clear.")
+			return
+		end
+		steer(now)
+	else
+		blocked("Unknown phase: " .. tostring(phase))
+	end
+end
+
+local function cleanup()
+	if not alive then
+		return
+	end
+	alive = false
+	if reg.cleanup == cleanup then
+		reg.cleanup = nil
+	end
+	clearDrag()
+	setMarkerVisible(false)
+	hideHackerView()
+	if hv.gui then
+		hv.gui:Destroy()
+		hv.gui = nil
+	end
+	if config.fpsBoost then
+		setFpsBoost(false)
+	end
+	if config.render3dOff then
+		setRender3dOff(false)
+	end
+	if vpConn then
+		vpConn:Disconnect()
+		vpConn = nil
+	end
+	for _, conn in ipairs(connections) do
+		conn:Disconnect()
+	end
+	table.clear(connections)
+	if reg.owner == C then
+		reg.capture, reg.owner = nil, nil
+		for key, h in pairs(reg.hooks) do
+			if h.engine[key] == h.wrapper and not table.isfrozen(h.engine) then
+				h.engine[key] = h.orig
+			end
+		end
+		table.clear(reg.hooks)
+	end
+end
+reg.cleanup = cleanup
+
+trackConn(screenGui.Destroying:Connect(cleanup))
+if script and script.Destroying then
+	trackConn(script.Destroying:Connect(function()
+		cleanup()
+		screenGui:Destroy()
+	end))
+end
+trackConn(RunService.Heartbeat:Connect(function()
+	local ok, err = pcall(heartbeat)
+	if not ok and alive then
+		clearDrag()
+		hideMarker()
+		hideHackerView()
+		report("loop", "Autoplay: " .. tostring(err), 5)
+		setBadge("ERROR", "Check Config for details.")
+		C.nextTick = os.clock() + 0.5
+	end
+end))
+
+-- Initialize default enabled features cleanly on startup
+if config.fpsBoost then
+	setFpsBoost(true)
+end
+if config.autoplay and config.autoMaxOnEnable then
+	preset(MAX_DAMAGE, true)
+end
+updateDpsPreview()
+pushLog("Last Warzone | Smile B loaded. RightShift toggles panel.")
+task.spawn(connectEngine)
