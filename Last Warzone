@@ -58,6 +58,9 @@ local DEFAULTS = reg.defaults
 for i, w in ipairs(WEAPONS) do
 	if not DEFAULTS[i] then
 		DEFAULTS[i] = { fireRate = w.fireRate, damage = w.damage }
+	elseif not table.isfrozen(w) then
+		-- An earlier copy may have applied its preset to every tier in this session.
+		w.fireRate, w.damage = DEFAULTS[i].fireRate, DEFAULTS[i].damage
 	end
 end
 
@@ -78,11 +81,11 @@ end
 local config = {
 	autoplay = true,
 	autoChest = true,
-	autoDeleteEnemies = true,
+	autoDeleteEnemies = false,
 	fpsBoost = true,
 	hackerView = true,
 	render3dOff = false,
-	autoMaxOnEnable = true,
+	autoBuy = true,
 	tracerLines = true,
 	valueTags = true,
 	antiAfk = false,
@@ -143,6 +146,7 @@ local BADGE_COLORS = {
 	BOSS = THEME.boss,
 	CLUSTER = THEME.combat,
 	CHEST = THEME.loot,
+	BUY = THEME.good,
 	RETURN = THEME.warn,
 	RESULT = THEME.good,
 	SCAN = THEME.subtext,
@@ -942,14 +946,14 @@ sectionLabel(tunerPage, "Weapon Stats", 58)
 local selectedTier = "All"
 local fireRateSlider, damageSlider, updateDpsPreview, applyBtn, resetBtn
 
-fireRateSlider = makeSlider(tunerPage, 76, "Fire Rate", 0, MAX_RATE, 0.5, MAX_RATE, function(v)
+fireRateSlider = makeSlider(tunerPage, 76, "Fire Rate", 0, MAX_RATE, 0.5, WEAPONS[1].fireRate, function(v)
 	return shortStat(v, MAX_RATE)
 end, function()
 	if updateDpsPreview then
 		updateDpsPreview()
 	end
 end)
-damageSlider = makeSlider(tunerPage, 128, "Damage", 0, MAX_DAMAGE, 0.5, MAX_DAMAGE, function(v)
+damageSlider = makeSlider(tunerPage, 128, "Damage", 0, MAX_DAMAGE, 0.5, WEAPONS[1].damage, function(v)
 	return shortStat(v, MAX_DAMAGE)
 end, function()
 	if updateDpsPreview then
@@ -1084,7 +1088,7 @@ local tunerNote = create("TextLabel", {
 	Size = UDim2.new(1, 0, 0, 24),
 	Position = UDim2.fromOffset(0, 322),
 	BackgroundTransparency = 1,
-	Text = "MAX uses fastest volley interval and 1B damage.",
+	Text = "Normal weapons by default. Presets apply immediately.",
 	TextColor3 = THEME.muted,
 	Font = Enum.Font.Gotham,
 	TextSize = 10,
@@ -1152,12 +1156,6 @@ makeToggle(configPage, 203, 25, "Idle Input (Anti-AFK)", config.antiAfk, functio
 	config.antiAfk = on
 end)
 
-makeToggle(configPage, 230, 25, "Apply MAX on enable", config.autoMaxOnEnable, function(on)
-	config.autoMaxOnEnable = on
-	if on and config.autoplay then
-		controller.applyMax()
-	end
-end)
 sectionLabel(configPage, "Event Log", 261)
 local clearLogBtn = create("TextButton", {
 	Size = UDim2.fromOffset(44, 14),
@@ -1531,16 +1529,8 @@ local function targetTierIndices()
 	return (idx and WEAPONS[idx]) and { idx } or {}
 end
 
-local function applyWeapons(fr, dmg, forceAll)
-	local indices
-	if forceAll then
-		indices = {}
-		for i = 1, #WEAPONS do
-			indices[i] = i
-		end
-	else
-		indices = targetTierIndices()
-	end
+local function applyWeapons(fr, dmg)
+	local indices = targetTierIndices()
 	if #indices == 0 then
 		return false
 	end
@@ -1569,29 +1559,27 @@ end
 
 trackConn(applyBtn.Activated:Connect(function()
 	local fr, dmg = fireRateSlider.get(), damageSlider.get()
-	if applyWeapons(fr, dmg, false) then
+	if applyWeapons(fr, dmg) then
 		local m = "Applied " .. shortStat(fr, MAX_RATE) .. " / " .. shortStat(dmg, MAX_DAMAGE) .. " to " .. scopeLabel()
 		note(m, THEME.good)
 		pushLog(m)
 	end
 end))
 
-local function preset(damage, all)
+local function preset(damage)
 	fireRateSlider.set(MAX_RATE, false)
 	damageSlider.set(damage, false)
-	if applyWeapons(MAX_RATE, damage, all) then
-		local msg = (damage == MAX_DAMAGE and "MAX" or "High")
-			.. " applied to "
-			.. (all and "all tiers" or scopeLabel())
+	if applyWeapons(MAX_RATE, damage) then
+		local msg = (damage == MAX_DAMAGE and "MAX" or "High") .. " applied to " .. scopeLabel()
 		note(msg, THEME.good)
 		pushLog(msg)
 	end
 end
 trackConn(maxBtn.Activated:Connect(function()
-	preset(MAX_DAMAGE, false)
+	preset(MAX_DAMAGE)
 end))
 trackConn(highBtn.Activated:Connect(function()
-	preset(HIGH_DAMAGE, false)
+	preset(HIGH_DAMAGE)
 end))
 trackConn(resetBtn.Activated:Connect(function()
 	for _, i in ipairs(targetTierIndices()) do
@@ -2945,17 +2933,11 @@ local function connectEngine()
 	discover()
 end
 
-controller.applyMax = function()
-	preset(MAX_DAMAGE, true)
-end
 local function enable(on)
 	config.autoplay = on
 	C.phase, C.lobby, C.ending, C.nextTick = nil, nil, nil, 0
 	resetMotion()
 	pushLog(on and "Autoplay ON" or "Autoplay OFF")
-	if on and config.autoMaxOnEnable then
-		preset(MAX_DAMAGE, true)
-	end
 	if not on then
 		setBadge("OFF", "Autoplay is off.")
 	end
@@ -2966,7 +2948,11 @@ makeToggle(botPage, 178, 27, "Enable Autoplay", config.autoplay, enable)
 makeToggle(botPage, 208, 27, "Collect Free Chest", config.autoChest, function(on)
 	config.autoChest = on
 end)
-C.cleanSwitch = makeToggle(botPage, 238, 27, "Auto Delete Enemies + MiniBoss", config.autoDeleteEnemies, function(on)
+C.buySwitch = makeToggle(botPage, 238, 27, "Auto Buy Damage + Fire Rate (coins)", config.autoBuy, function(on)
+	config.autoBuy = on
+	pushLog(on and "Coin upgrades ON after each run" or "Coin upgrades OFF")
+end)
+C.cleanSwitch = makeToggle(configPage, 230, 25, "Auto Delete Enemies + MiniBoss", config.autoDeleteEnemies, function(on)
 	config.autoDeleteEnemies = on
 	pushLog(on and "Auto Delete Enemies ON" or "Auto Delete Enemies OFF")
 end)
@@ -3218,6 +3204,129 @@ local function results(now)
 	end)
 end
 
+-- The same card can switch from coins to a gem offer. Require both the
+-- live pad and the profile to agree before using the game's buy callback.
+local function coinOffer(h, stat)
+	local damage = stat == "Damage"
+	if not damage and stat ~= "FireRate" then
+		return nil
+	end
+	local p, pads = h.profile, runner.pads
+	if not p or not pads or pads.hud ~= h or pads.pending or (pads.queued or 0) > 0 then
+		return nil
+	end
+	if (h.walkGoal and h.walkGoal ~= stat) or (h.walkPad and h.walkPad ~= stat) then
+		return nil
+	end
+	local card = pads.byId and pads.byId[stat]
+	if not card or card.id ~= stat or card.enabled ~= true or card.gems ~= nil then
+		return nil
+	end
+	local field = damage and "damageLevel" or "fireRateLevel"
+	local level = p[field]
+	local cap = GameConfig[damage and "MAX_DAMAGE_LV" or "MAX_FIRE_RATE_LV"]
+	if not finite(level) or level < 0 or level % 1 ~= 0 or not finite(cap) or level >= cap or card.level ~= level then
+		return nil
+	end
+	local cost = p[damage and "damageCost" or "fireRateCost"]
+	if cost == nil then
+		local campaign = p.selectedLevel or p.level
+		if not finite(campaign) then
+			return nil
+		end
+		local ok, value = pcall(UpgradeMath.GetCombatUpgradeCost, campaign, level)
+		if not ok then
+			report("cost" .. stat, "Unable to price " .. stat .. " - " .. tostring(value))
+			return nil
+		end
+		cost = value
+	end
+	if not finite(cost) or cost <= 0 or cost ~= card.cost then
+		report("price" .. stat, "Skipped " .. stat .. " because the coin price was not confirmed.")
+		return nil
+	end
+	if not finite(p.coins) or p.coins < cost then
+		return nil
+	end
+	return { stat = stat, field = field, level = level, cost = cost }
+end
+
+local function tryCoinUpgrade()
+	local visit = C.upgrades
+	if not config.autoBuy or not visit or visit.stopped then
+		return false
+	end
+	local h = hud
+	if type(h.cb.onBuyUpgrade) ~= "function" or not runner.pads.byId or not finite(h.profile.coins) then
+		report("buy", "Coin upgrades unavailable. Check the upgrade cards, coin balance and HUD callback.", 30)
+		return false
+	end
+	local pick
+	for _, stat in ipairs({ "Damage", "FireRate" }) do
+		if not visit[stat] then
+			local offer = coinOffer(h, stat)
+			if
+				offer
+				and (not pick or offer.level < pick.level or (offer.level == pick.level and offer.cost < pick.cost))
+			then
+				pick = offer
+			end
+		end
+	end
+	if not pick then
+		return false
+	end
+	clearDrag()
+	local label = pick.stat == "Damage" and "Damage" or "Fire Rate"
+	visit[pick.stat] = true
+	setBadge("BUY", label .. " +1 for " .. formatCompact(pick.cost) .. " coins")
+	local balance, diamonds = h.profile.coins, h.profile.diamonds
+	local source = runner
+	perform("Upgrade " .. label, function()
+		if
+			not alive
+			or reg.owner ~= C
+			or not config.autoBuy
+			or not config.autoplay
+			or C.upgrades ~= visit
+			or runner ~= source
+			or runner.phase ~= "ready"
+			or not runner.lobbyVisible
+			or runner.modalOpen
+			or runner.preparing
+			or h.transitionBusy
+			or h.resultOpen
+			or h.chestOpen
+			or h.storeOpen
+			or not runner.canStartRun()
+		then
+			return false
+		end
+		local live = coinOffer(h, pick.stat)
+		if not live or live.level ~= pick.level or live.cost ~= pick.cost or h.profile.coins ~= balance then
+			return false
+		end
+		h.cb.onBuyUpgrade(pick.stat, 0)
+		return true
+	end, function(ok, sent)
+		local p = h.profile
+		if
+			ok
+			and sent
+			and p
+			and p[pick.field] == pick.level + 1
+			and p.coins == balance - pick.cost
+			and p.diamonds == diamonds
+		then
+			pushLog(label .. " upgraded to " .. p[pick.field] .. " for " .. formatCompact(pick.cost) .. " coins")
+		else
+			visit.stopped = true
+			report("buyCheck", label .. " purchase unconfirmed. Skipping further upgrades this visit.", 3)
+		end
+	end)
+	return true
+end
+
 local function lobbyStep(now)
 	if not runner.lobbyVisible then
 		if runner.lobbyVisible == nil and now - C.entered > 8 then
@@ -3262,6 +3371,9 @@ local function lobbyStep(now)
 	end
 	local state = C.lobby
 	if tryChest(now, state) then
+		return
+	end
+	if tryCoinUpgrade() then
 		return
 	end
 	local outside = math.abs(runner.squadX) > 9
@@ -3470,9 +3582,11 @@ local function heartbeat()
 		if phase == "ended" and not C.counted then
 			C.counted = true
 			track.runs += 1
+			C.upgrades = {}
 			local wiped = runner.soldierCount == 0 and " (squad wiped)" or ""
 			pushLog("Run " .. track.runs .. " ended" .. wiped)
 		elseif phase == "running" then
+			C.upgrades = nil
 			C.ending = nil
 		end
 	end
@@ -4061,9 +4175,6 @@ end))
 -- Initialize default enabled features cleanly on startup
 if config.fpsBoost then
 	setFpsBoost(true)
-end
-if config.autoplay and config.autoMaxOnEnable then
-	preset(MAX_DAMAGE, true)
 end
 updateDpsPreview()
 pushLog("Last Warzone | Smile B Ready. RightShift toggles panel.")
