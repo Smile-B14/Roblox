@@ -2541,7 +2541,29 @@ local function decideSteering(sq, maxRange)
 		track.committedGate = nil
 	end
 
+	sq.blockers, sq.reds = imminent, imminentRedGates
 	local function finalize(desiredX, markerZ, badge, reason, blks)
+		-- All boss targeting paths yield to the closest approaching enemy.
+		if badge == "BOSS" then
+			local nearest, distance = nil, math.min(20, markerZ - front)
+			for _, e in ipairs(runner.enemies or {}) do
+				if e.alive == false or e.hasPassed or (e.hp or 1) <= 0 then
+					continue
+				end
+				local pos = entryPos(e)
+				if pos and pos.Z >= front - 1 and pos.Z - front < distance then
+					nearest, distance = pos, pos.Z - front
+				end
+			end
+			if nearest then
+				markerZ = nearest.Z
+				if distance <= 12 then
+					desiredX, badge, reason = sq.squadX, "DODGE", "Keeping clear of nearby enemies"
+				else
+					desiredX, badge, reason = nearest.X, "CLUSTER", "Clearing enemies before boss"
+				end
+			end
+		end
 		local safeX, dodged, dMsg = applySafetyFilter(
 			desiredX,
 			blks or imminent,
@@ -2775,6 +2797,7 @@ local function hideMarker()
 end
 
 local function resetMotion()
+	C.dodgeX = nil
 	track.collector = nil
 	clearDrag()
 	hideMarker()
@@ -2931,6 +2954,13 @@ local function connectEngine()
 		pushLog("Listening: " .. table.concat(names, ", "))
 	end
 	discover()
+	local contacts = ReplicatedStorage.Data:FindFirstChild("BossContacts")
+	if contacts then
+		local loaded, data = pcall(require, contacts)
+		if loaded and type(data) == "table" then
+			C.contacts = data
+		end
+	end
 end
 
 local function enable(on)
@@ -2948,9 +2978,9 @@ makeToggle(botPage, 178, 27, "Enable Autoplay", config.autoplay, enable)
 makeToggle(botPage, 208, 27, "Collect Free Chest", config.autoChest, function(on)
 	config.autoChest = on
 end)
-C.buySwitch = makeToggle(botPage, 238, 27, "Auto Buy Damage + Fire Rate (coins)", config.autoBuy, function(on)
+C.buySwitch = makeToggle(botPage, 238, 27, "Max Damage + Fire Rate (coins only)", config.autoBuy, function(on)
 	config.autoBuy = on
-	pushLog(on and "Coin upgrades ON after each run" or "Coin upgrades OFF")
+	pushLog(on and "Buying all affordable coin upgrades in lobby" or "Coin upgrades OFF")
 end)
 C.cleanSwitch = makeToggle(configPage, 230, 25, "Auto Delete Enemies + MiniBoss", config.autoDeleteEnemies, function(on)
 	config.autoDeleteEnemies = on
@@ -3215,7 +3245,7 @@ local function coinOffer(h, stat)
 	if not p or not pads or pads.hud ~= h or pads.pending or (pads.queued or 0) > 0 then
 		return nil
 	end
-	if (h.walkGoal and h.walkGoal ~= stat) or (h.walkPad and h.walkPad ~= stat) then
+	if h.walkPad and h.walkPad ~= stat then
 		return nil
 	end
 	local card = pads.byId and pads.byId[stat]
@@ -3251,26 +3281,47 @@ local function coinOffer(h, stat)
 	return { stat = stat, field = field, level = level, cost = cost }
 end
 
-local function tryCoinUpgrade()
-	local visit = C.upgrades
-	if not config.autoBuy or not visit or visit.stopped then
+local function tryCoinUpgrade(now, visit)
+	if not config.autoBuy or visit.stopped then
 		return false
 	end
 	local h = hud
+	-- A reply can precede the HUD refresh. Never submit the same level twice.
+	local pending = visit.confirm
+	if pending then
+		local p = h.profile
+		local card = runner.pads.byId and runner.pads.byId[pending.stat]
+		local level = pending.level + 1
+		if
+			p[pending.field] == level
+			and p.coins == pending.balance - pending.cost
+			and p.diamonds == pending.diamonds
+			and card
+			and card.level == level
+		then
+			visit.confirm = nil
+			pushLog(pending.label .. " upgraded to " .. level .. " for " .. formatCompact(pending.cost) .. " coins")
+		elseif now < pending.deadline then
+			clearDrag()
+			setBadge("BUY", "Confirming " .. pending.label .. " level " .. level)
+			return true
+		else
+			visit.stopped = true
+			report("buyCheck", pending.label .. " purchase unconfirmed. Stopping purchases this visit.", 3)
+			return false
+		end
+	end
 	if type(h.cb.onBuyUpgrade) ~= "function" or not runner.pads.byId or not finite(h.profile.coins) then
 		report("buy", "Coin upgrades unavailable. Check the upgrade cards, coin balance and HUD callback.", 30)
 		return false
 	end
 	local pick
 	for _, stat in ipairs({ "Damage", "FireRate" }) do
-		if not visit[stat] then
-			local offer = coinOffer(h, stat)
-			if
-				offer
-				and (not pick or offer.level < pick.level or (offer.level == pick.level and offer.cost < pick.cost))
-			then
-				pick = offer
-			end
+		local offer = coinOffer(h, stat)
+		if
+			offer and (not pick or offer.level < pick.level or (offer.level == pick.level and offer.cost < pick.cost))
+		then
+			pick = offer
 		end
 	end
 	if not pick then
@@ -3278,8 +3329,11 @@ local function tryCoinUpgrade()
 	end
 	clearDrag()
 	local label = pick.stat == "Damage" and "Damage" or "Fire Rate"
-	visit[pick.stat] = true
-	setBadge("BUY", label .. " +1 for " .. formatCompact(pick.cost) .. " coins")
+	setBadge("BUY", label .. " Lv " .. (pick.level + 1) .. " for " .. formatCompact(pick.cost) .. " coins")
+	if now < (visit.nextBuy or 0) then
+		return true
+	end
+	visit.nextBuy = now + 0.15
 	local balance, diamonds = h.profile.coins, h.profile.diamonds
 	local source = runner
 	perform("Upgrade " .. label, function()
@@ -3288,7 +3342,7 @@ local function tryCoinUpgrade()
 			or reg.owner ~= C
 			or not config.autoBuy
 			or not config.autoplay
-			or C.upgrades ~= visit
+			or C.lobby ~= visit
 			or runner ~= source
 			or runner.phase ~= "ready"
 			or not runner.lobbyVisible
@@ -3309,16 +3363,17 @@ local function tryCoinUpgrade()
 		h.cb.onBuyUpgrade(pick.stat, 0)
 		return true
 	end, function(ok, sent)
-		local p = h.profile
-		if
-			ok
-			and sent
-			and p
-			and p[pick.field] == pick.level + 1
-			and p.coins == balance - pick.cost
-			and p.diamonds == diamonds
-		then
-			pushLog(label .. " upgraded to " .. p[pick.field] .. " for " .. formatCompact(pick.cost) .. " coins")
+		if ok and sent then
+			visit.confirm = {
+				stat = pick.stat,
+				field = pick.field,
+				level = pick.level,
+				cost = pick.cost,
+				label = label,
+				balance = balance,
+				diamonds = diamonds,
+				deadline = os.clock() + 1.25,
+			}
 		else
 			visit.stopped = true
 			report("buyCheck", label .. " purchase unconfirmed. Skipping further upgrades this visit.", 3)
@@ -3373,7 +3428,7 @@ local function lobbyStep(now)
 	if tryChest(now, state) then
 		return
 	end
-	if tryCoinUpgrade() then
+	if tryCoinUpgrade(now, state) then
 		return
 	end
 	local outside = math.abs(runner.squadX) > 9
@@ -3384,6 +3439,211 @@ local function lobbyStep(now)
 	else
 		setBadge("WAIT", "Start line blocked. Checking lobby movement...")
 	end
+end
+
+-- Project the active attack onto the squad's depth, using the contact
+-- polygons delivered with the level. Leave the engine's hit state untouched.
+local function avoidAttacks(sq, desired, limit)
+	local hazards = {}
+	local center = finite(runner.formationX) and runner.formationX or sq.squadX
+	local left, right, back, front = 0, 0, math.huge, -math.huge
+	local data = C.contacts
+	local horizon = 0.55
+	local lag = (runner.lossReflowSlow or 0) > 0 and 0.2 or 0.12
+	local function add(lo, hi, dt)
+		if lo > hi then
+			return
+		end
+		-- The engine eases the squad target first, then each soldier follows it.
+		local t = math.max(0, dt - 0.025)
+		local follow = math.exp(-t / lag)
+		local drift = (follow - math.exp(-18 * t)) / (18 * lag - 1)
+		local gain = math.max(0, 1 - follow - drift)
+		local base = center * follow + sq.squadX * drift
+		if t < (runner.lossReflowPause or 0) then
+			gain = 1 - math.exp(-18 * t)
+			base = center - gain * sq.squadX
+		end
+		table.insert(hazards, {
+			lo = lo - right - 0.6,
+			hi = hi - left + 0.6,
+			base = base,
+			gain = gain,
+			time = dt,
+		})
+	end
+	local function projectTrack(b, frames, first, elapsed, start, stop)
+		local hz, sides = data.hz, data.sides
+		local scale = SCALE / data.units
+		local zMin, zMax = b.pos.Z - front - 0.3, b.pos.Z - back + 0.3
+		local from = math.max(1, math.floor(start * hz - first) + 1)
+		local last = math.min(#frames, math.ceil(stop * hz - first) + 1)
+		for i = from, last do
+			local a, nextFrame = frames[i], frames[i + 1]
+			if type(a) ~= "table" or #a < sides then
+				continue
+			end
+			local other = type(nextFrame) == "table" and #nextFrame >= sides and nextFrame or a
+			local function bound(j)
+				return math.max(a[j], other[j]) * scale
+			end
+			local low = math.max(zMin, -bound(3 * sides / 4 + 1))
+			local high = math.min(zMax, bound(sides / 4 + 1))
+			if low > high then
+				continue
+			end
+			local lo, hi = -bound(sides / 2 + 1), bound(1)
+			-- Each polygon entry bounds the dot product along one radial axis.
+			for j = 2, sides do
+				local axis = C.axes[j]
+				local x, z = axis.x, axis.z
+				if math.abs(x) < 1e-6 then
+					continue
+				end
+				local edge = (bound(j) - math.min(z * low, z * high)) / x
+				if x < 0 then
+					lo = math.max(lo, edge)
+				else
+					hi = math.min(hi, edge)
+				end
+				if lo > hi then
+					break
+				end
+			end
+			local dt = math.max(start, (first + i - 1) / hz) - elapsed
+			add(b.pos.X + lo, b.pos.X + hi, dt)
+		end
+	end
+	if #(runner.bosses or {}) == 0 and #(runner.enemies or {}) == 0 then
+		return nil
+	end
+	for _, unit in ipairs(runner.soldiers) do
+		local pos = unit.curPos
+		if unit.alive == false or unit.dead or typeof(pos) ~= "Vector3" then
+			continue
+		end
+		left, right = math.min(left, pos.X - center), math.max(right, pos.X - center)
+		back, front = math.min(back, pos.Z), math.max(front, pos.Z)
+	end
+	for _, b in ipairs(runner.bosses or {}) do
+		if not b.isAttacking or b.alive == false or not b.pos or (b.hp or 1) <= 0 then
+			continue
+		end
+		local skills = b.spec and b.spec.skills
+		local index = b.activeSkillIdx or 1
+		local skill = skills and (skills[index] or skills[1])
+		local elapsed = b.skillElapsed or 0
+		local start = math.max(elapsed, skill and skill.hbDelay or 0)
+		local stop = math.min(elapsed + horizon, skill and skill.dur or math.huge)
+		if start > stop then
+			continue
+		end
+		local types = data and (data.tracks or data)
+		local attacks = types and types[b.bossType]
+		local attack = attacks and attacks[index]
+		if
+			attack
+			and type(attack.tracks) == "table"
+			and #attack.tracks > 0
+			and finite(attack.first)
+			and finite(data.sides)
+			and data.sides >= 4
+			and data.sides % 4 == 0
+			and finite(data.units)
+			and data.units > 0
+			and finite(data.hz)
+			and data.hz > 0
+		then
+			if not C.axes or #C.axes ~= data.sides then
+				C.axes = {}
+				for j = 1, data.sides do
+					local angle = (j - 1) * 2 * math.pi / data.sides
+					C.axes[j] = { x = math.cos(angle), z = math.sin(angle) }
+				end
+			end
+			for k, frames in ipairs(attack.tracks) do
+				if type(frames) == "table" and not bit32.btest(b.skillHits or 0, bit32.lshift(1, k - 1)) then
+					projectTrack(b, frames, attack.first, elapsed, start, stop)
+				end
+			end
+		else
+			-- Missing level data: sidestep the boss during its damage window.
+			local radius = math.min(limit, math.max((b.spec and b.spec.radius or 2) * SCALE, 4))
+			add(b.pos.X - radius, b.pos.X + radius, start - elapsed)
+			add(b.pos.X - radius, b.pos.X + radius, stop - elapsed)
+		end
+	end
+	-- Enemy contact is measured 0.96 studs in front of each soldier. Also
+	-- check the route to the target so a dodge won't cut across a second pack.
+	local bossCount = #hazards
+	for _, e in ipairs(runner.enemies or {}) do
+		if e.alive == false or (e.hp or 1) <= 0 then
+			continue
+		end
+		local pos = entryPos(e)
+		if not pos or pos.Z < back - 2 or pos.Z > front + 20 then
+			continue
+		end
+		local vel = e.vel
+		local vx = vel and vel.X or 0
+		local vz = vel and vel.Z or -CONST.DEFAULT_FWD_SPEED
+		if math.abs(vz) < 0.05 and pos.Z > front + 3 then
+			vz = -CONST.DEFAULT_FWD_SPEED
+		end
+		for step = 0, 7 do
+			local dt = step * 0.1
+			local z = pos.Z + vz * dt - 0.96
+			local dz = math.max(0, back - z, z - front)
+			if dz <= 2.8 then
+				local x = pos.X + vx * dt
+				local radius = math.sqrt(math.max(0, 2.8 ^ 2 - dz ^ 2)) + math.abs(vx) * 0.05
+				add(x - radius, x + radius, dt)
+			end
+		end
+	end
+	if #hazards == 0 then
+		return nil
+	end
+	local function risk(x)
+		local worst, total, near = 0, 0, false
+		for i, h in ipairs(hazards) do
+			local projected = h.base + h.gain * x
+			local depth = math.min(projected - h.lo, h.hi - projected)
+			if depth >= 0 then
+				local danger = (1 + depth) / (0.2 + h.time)
+				worst = math.max(worst, danger)
+				total += danger
+				if i > bossCount then
+					near = true
+				end
+			end
+		end
+		return worst + total * 0.1, near
+	end
+	local riskNow, near = risk(desired)
+	if riskNow == 0 then
+		return nil
+	end
+	local best, score = nil, math.huge
+	local steps = math.ceil(2 * limit / 0.5)
+	for i = 0, steps do
+		local x = limit * (2 * i / steps - 1)
+		local danger = risk(x)
+		local cost = danger * 100 + math.abs(x - desired) + 0.6 * math.abs(x - center)
+		if
+			minClearance(x, sq.blockers, sq.halfW) < CONST.SAFE_CLEARANCE
+			or minRedClearance(x, sq.reds, 0.5 * SCALE) < CONST.SAFE_CLEARANCE
+		then
+			cost += 200
+		end
+		if C.dodgeX then
+			cost += 0.5 * math.abs(x - C.dodgeX)
+		end
+		if cost < score then
+			best, score = x, cost
+		end
+	end
+	return best, near
 end
 
 local function steer(now)
@@ -3461,7 +3721,14 @@ local function steer(now)
 		missing("steering target")
 		return
 	end
-	C.aim = math.clamp(x, -runner.maxRangeStuds, runner.maxRangeStuds)
+	x = math.clamp(x, -runner.maxRangeStuds, runner.maxRangeStuds)
+	local dodge, near = avoidAttacks(sq, x, runner.maxRangeStuds)
+	C.dodgeX = dodge
+	if dodge then
+		x, z, badge = dodge, sq.front + 3, "DODGE"
+		reason = string.format("Dodging %s • lane %+.1f", near and "nearby enemies" or "boss attack", x)
+	end
+	C.aim = x
 	runner.targetX = C.aim
 	setBadge(badge, reason)
 	if config.showMarker and markerPart then
@@ -3582,11 +3849,9 @@ local function heartbeat()
 		if phase == "ended" and not C.counted then
 			C.counted = true
 			track.runs += 1
-			C.upgrades = {}
 			local wiped = runner.soldierCount == 0 and " (squad wiped)" or ""
 			pushLog("Run " .. track.runs .. " ended" .. wiped)
 		elseif phase == "running" then
-			C.upgrades = nil
 			C.ending = nil
 		end
 	end
