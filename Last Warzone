@@ -3551,7 +3551,8 @@ end
 
 -- Hacker View uses the same world coordinates and gate estimates as steering.
 -- A separate render connection keeps display errors out of the movement loop.
-do
+-- Give the overlay its own register frame even with compiler optimizations off.
+local function mountHackerView()
 	local layer = create("Frame", {
 		Name = "HackerView",
 		Size = UDim2.fromScale(1, 1),
@@ -3999,6 +4000,7 @@ do
 		end
 	end))
 end
+mountHackerView()
 
 local function cleanup()
 	if not alive then
