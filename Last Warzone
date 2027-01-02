@@ -1674,11 +1674,14 @@ local function inspectSquad()
 	local x = runner.squadX
 	local xs = {}
 	local front, half = -math.huge, 0.5
+	local back, minX, maxX = math.huge, math.huge, -math.huge
 	for _, s in ipairs(runner.soldiers) do
 		if s.alive ~= false and not s.dead and typeof(s.curPos) == "Vector3" then
 			table.insert(xs, s.curPos.X)
 			half = math.max(half, math.abs(s.curPos.X - x))
 			front = math.max(front, s.curPos.Z)
+			back = math.min(back, s.curPos.Z)
+			minX, maxX = math.min(minX, s.curPos.X), math.max(maxX, s.curPos.X)
 		end
 	end
 	if #xs == 0 then
@@ -1698,6 +1701,9 @@ local function inspectSquad()
 	local n = GameConfig.USE_ALL_FOLLOWERS == false and (runner.soldierCount or #xs) or #xs
 	return {
 		squadX = x,
+		back = back,
+		minX = minX,
+		maxX = maxX,
 		front = front,
 		count = #xs,
 		halfW = math.min(half, 5.5),
@@ -2465,9 +2471,8 @@ local function decideSteering(sq, maxRange)
 			local val = tonumber(g.value) or 0
 			local proj, growth = projectGate(g, sq)
 			local gain = gateGain(g, proj, sq)
-			local isRed = isNegativeGate(g, proj)
-				or gain < 0
-				or (isNegativeGate(g, val) and (gain <= 0 or gateRowT <= 0.5))
+			-- Never count on future shots turning a currently red gate green.
+			local isRed = isNegativeGate(g, val) or isNegativeGate(g, proj) or gain < 0
 			if not isRed and (gain > 0 or growth > 0) and reach then
 				anyGoodReach = true
 			end
@@ -2543,27 +2548,6 @@ local function decideSteering(sq, maxRange)
 
 	sq.blockers, sq.reds = imminent, imminentRedGates
 	local function finalize(desiredX, markerZ, badge, reason, blks)
-		-- All boss targeting paths yield to the closest approaching enemy.
-		if badge == "BOSS" then
-			local nearest, distance = nil, math.min(20, markerZ - front)
-			for _, e in ipairs(runner.enemies or {}) do
-				if e.alive == false or e.hasPassed or (e.hp or 1) <= 0 then
-					continue
-				end
-				local pos = entryPos(e)
-				if pos and pos.Z >= front - 1 and pos.Z - front < distance then
-					nearest, distance = pos, pos.Z - front
-				end
-			end
-			if nearest then
-				markerZ = nearest.Z
-				if distance <= 12 then
-					desiredX, badge, reason = sq.squadX, "DODGE", "Keeping clear of nearby enemies"
-				else
-					desiredX, badge, reason = nearest.X, "CLUSTER", "Clearing enemies before boss"
-				end
-			end
-		end
 		local safeX, dodged, dMsg = applySafetyFilter(
 			desiredX,
 			blks or imminent,
@@ -2619,6 +2603,34 @@ local function decideSteering(sq, maxRange)
 		return best
 	end
 
+	-- Check combat before committing to a pickup, tire, gate, prop or boss.
+	-- A mob past the front row can still make contact with a trailing soldier.
+	local threat, bestDistance = nil, math.huge
+	for _, e in ipairs(runner.enemies or {}) do
+		if e.alive == false or (e.hp or 1) <= 0 then
+			continue
+		end
+		local pos = entryPos(e)
+		if not pos or pos.Z < sq.back - 1.8 or pos.Z > front + math.min(sq.range, 26) then
+			continue
+		end
+		local dx = math.max(0, sq.minX - pos.X, pos.X - sq.maxX)
+		local dz = math.max(0, pos.Z - front - 0.96)
+		local distance = dx * dx + dz * dz
+		if distance < bestDistance and (dz > 8 or dx < 13) then
+			threat, bestDistance = pos, distance
+		end
+	end
+	if threat then
+		track.collector, track.committedProp, track.committedGate = nil, nil, nil
+		corrLo, corrHi = nil, nil
+		if threat.Z - front <= 12 then
+			-- Keep the current lane unless the collision forecast requires a dodge.
+			-- Never turn toward an enemy that is beside or behind the muzzle.
+			return finalize(sq.squadX, front + 3, "DODGE", "Keeping clear of nearby enemies")
+		end
+		return finalize(threat.X, threat.Z, "CLUSTER", "Engaging nearby enemies first")
+	end
 	local pickup = config.targetLoot and interceptGem(sq, maxRange, imminent, imminentRedGates, bestGate)
 	if pickup then
 		track.committedProp = nil
@@ -3254,13 +3266,16 @@ local function coinOffer(h, stat)
 	end
 	local field = damage and "damageLevel" or "fireRateLevel"
 	local level = p[field]
+	if level == nil and card.level == 0 then
+		level = 0
+	end
 	local cap = GameConfig[damage and "MAX_DAMAGE_LV" or "MAX_FIRE_RATE_LV"]
 	if not finite(level) or level < 0 or level % 1 ~= 0 or not finite(cap) or level >= cap or card.level ~= level then
 		return nil
 	end
 	local cost = p[damage and "damageCost" or "fireRateCost"]
 	if cost == nil then
-		local campaign = p.selectedLevel or p.level
+		local campaign = p.selectedLevel or p.level or runner.levelNum
 		if not finite(campaign) then
 			return nil
 		end
@@ -3286,38 +3301,86 @@ local function tryCoinUpgrade(now, visit)
 		return false
 	end
 	local h = hud
-	-- A reply can precede the HUD refresh. Never submit the same level twice.
+	-- Confirm by level. Run rewards can be credited between purchase and refresh.
 	local pending = visit.confirm
 	if pending then
 		local p = h.profile
 		local card = runner.pads.byId and runner.pads.byId[pending.stat]
 		local level = pending.level + 1
-		if
-			p[pending.field] == level
-			and p.coins == pending.balance - pending.cost
-			and p.diamonds == pending.diamonds
+		if finite(pending.diamonds) and finite(p.diamonds) and p.diamonds < pending.diamonds then
+			visit.stopped = true
+			report("wallet", "Gem balance decreased. Coin upgrades paused for this visit.")
+			return false
+		elseif
+			finite(p[pending.field])
+			and p[pending.field] >= level
+			and finite(p.coins)
+			and p.coins >= 0
+			and (p.diamonds == pending.diamonds or (finite(p.diamonds) and finite(pending.diamonds) and p.diamonds > pending.diamonds))
 			and card
-			and card.level == level
+			and card.level == p[pending.field]
 		then
 			visit.confirm = nil
-			pushLog(pending.label .. " upgraded to " .. level .. " for " .. formatCompact(pending.cost) .. " coins")
+			visit.syncUntil = nil
+			pushLog(
+				pending.label
+					.. " upgraded to "
+					.. p[pending.field]
+					.. " for "
+					.. formatCompact(pending.cost)
+					.. " coins"
+			)
 		elseif now < pending.deadline then
 			clearDrag()
 			setBadge("BUY", "Confirming " .. pending.label .. " level " .. level)
 			return true
 		else
-			visit.stopped = true
-			report("buyCheck", pending.label .. " purchase unconfirmed. Stopping purchases this visit.", 3)
-			return false
+			visit.confirm = nil
+			visit.skip = visit.skip or {}
+			visit.skip[pending.stat] = true
+			report("buyCheck", pending.label .. " did not refresh. Skipping this stat until next visit.", 3)
 		end
 	end
 	if type(h.cb.onBuyUpgrade) ~= "function" or not runner.pads.byId or not finite(h.profile.coins) then
 		report("buy", "Coin upgrades unavailable. Check the upgrade cards, coin balance and HUD callback.", 30)
 		return false
 	end
-	local pick
+	local pick, waitingCards, cheapest = nil, false, math.huge
+	local p = h.profile
 	for _, stat in ipairs({ "Damage", "FireRate" }) do
+		local card = runner.pads.byId[stat]
+		local damage = stat == "Damage"
+		local level = p[damage and "damageLevel" or "fireRateLevel"] or 0
+		local cap = GameConfig[damage and "MAX_DAMAGE_LV" or "MAX_FIRE_RATE_LV"]
+		if finite(level) and finite(cap) and level >= cap then
+			continue
+		end
+		if visit.skip and visit.skip[stat] then
+			continue
+		end
+		if card and finite(card.cost) and card.cost > 0 then
+			cheapest = math.min(cheapest, card.cost)
+		end
 		local offer = coinOffer(h, stat)
+		if
+			not offer
+			and (
+				not card
+				or (
+					card.gems == nil
+					and finite(card.cost)
+					and card.cost <= p.coins
+					and (
+						card.level ~= level
+						or not card.enabled
+						or runner.pads.pending
+						or (runner.pads.queued or 0) > 0
+					)
+				)
+			)
+		then
+			waitingCards = true
+		end
 		if
 			offer and (not pick or offer.level < pick.level or (offer.level == pick.level and offer.cost < pick.cost))
 		then
@@ -3325,8 +3388,29 @@ local function tryCoinUpgrade(now, visit)
 		end
 	end
 	if not pick then
+		if waitingCards then
+			visit.syncUntil = visit.syncUntil or now + 1.2
+			if now < visit.syncUntil then
+				clearDrag()
+				setBadge("BUY", "Checking lobby upgrade cards...")
+				return true
+			end
+		end
+		local detail
+		if cheapest < math.huge and p.coins < cheapest then
+			detail = string.format("%s coins • next level costs %s", formatCompact(p.coins), formatCompact(cheapest))
+		elseif p.damageLevel == GameConfig.MAX_DAMAGE_LV and p.fireRateLevel == GameConfig.MAX_FIRE_RATE_LV then
+			detail = "Damage and Fire Rate at MAX"
+		else
+			detail = "No verified coin offer • " .. formatCompact(p.coins) .. " coins"
+		end
+		if visit.message ~= detail then
+			visit.message = detail
+			pushLog(detail)
+		end
 		return false
 	end
+	visit.message = nil
 	clearDrag()
 	local label = pick.stat == "Damage" and "Damage" or "Fire Rate"
 	setBadge("BUY", label .. " Lv " .. (pick.level + 1) .. " for " .. formatCompact(pick.cost) .. " coins")
@@ -3334,7 +3418,7 @@ local function tryCoinUpgrade(now, visit)
 		return true
 	end
 	visit.nextBuy = now + 0.15
-	local balance, diamonds = h.profile.coins, h.profile.diamonds
+	local diamonds = h.profile.diamonds
 	local source = runner
 	perform("Upgrade " .. label, function()
 		if
@@ -3357,7 +3441,7 @@ local function tryCoinUpgrade(now, visit)
 			return false
 		end
 		local live = coinOffer(h, pick.stat)
-		if not live or live.level ~= pick.level or live.cost ~= pick.cost or h.profile.coins ~= balance then
+		if not live or live.level ~= pick.level or live.cost ~= pick.cost or h.profile.diamonds ~= diamonds then
 			return false
 		end
 		h.cb.onBuyUpgrade(pick.stat, 0)
@@ -3370,9 +3454,8 @@ local function tryCoinUpgrade(now, visit)
 				level = pick.level,
 				cost = pick.cost,
 				label = label,
-				balance = balance,
 				diamonds = diamonds,
-				deadline = os.clock() + 1.25,
+				deadline = os.clock() + 3,
 			}
 		else
 			visit.stopped = true
@@ -3435,7 +3518,7 @@ local function lobbyStep(now)
 	local targetZ = outside and math.clamp(runner.squadZ, -36, -10) or 3
 	local moving = walk(0, targetZ, now, "start line")
 	if moving then
-		setBadge("LOBBY", "Walking to the start line...")
+		setBadge("LOBBY", (config.autoBuy and state.message) or "Walking to the start line...")
 	else
 		setBadge("WAIT", "Start line blocked. Checking lobby movement...")
 	end
@@ -3514,7 +3597,7 @@ local function avoidAttacks(sq, desired, limit)
 			add(b.pos.X + lo, b.pos.X + hi, dt)
 		end
 	end
-	if #(runner.bosses or {}) == 0 and #(runner.enemies or {}) == 0 then
+	if #(runner.bosses or {}) == 0 and #(runner.enemies or {}) == 0 and #(runner.gates or {}) == 0 then
 		return nil
 	end
 	for _, unit in ipairs(runner.soldiers) do
@@ -3576,6 +3659,7 @@ local function avoidAttacks(sq, desired, limit)
 	-- Enemy contact is measured 0.96 studs in front of each soldier. Also
 	-- check the route to the target so a dodge won't cut across a second pack.
 	local bossCount = #hazards
+	local chaseSpeed = math.max(1, (runner.moveSpeedM or GameConfig.MOVER_SPEED or 4) * SCALE)
 	for _, e in ipairs(runner.enemies or {}) do
 		if e.alive == false or (e.hp or 1) <= 0 then
 			continue
@@ -3590,19 +3674,73 @@ local function avoidAttacks(sq, desired, limit)
 		if math.abs(vz) < 0.05 and pos.Z > front + 3 then
 			vz = -CONST.DEFAULT_FWD_SPEED
 		end
-		for step = 0, 7 do
+		-- Movers turn toward the squad instead of travelling on a fixed ray.
+		-- Continue tracking their real motion even after they pass the front.
+		local x, z = pos.X, pos.Z
+		for step = 0, 8 do
 			local dt = step * 0.1
-			local z = pos.Z + vz * dt - 0.96
-			local dz = math.max(0, back - z, z - front)
+			local dz = math.max(0, back + 0.96 - z, z - 0.96 - front)
 			if dz <= 2.8 then
-				local x = pos.X + vx * dt
 				local radius = math.sqrt(math.max(0, 2.8 ^ 2 - dz ^ 2)) + math.abs(vx) * 0.05
 				add(x - radius, x + radius, dt)
 			end
+			if
+				not e.hasPassed
+				and z >= -0.15
+				and (e.isMover or (z <= 8 and math.abs(vx) < 0.1 and math.abs(vz) < 0.1))
+			then
+				local dx = sq.squadX - x
+				local dist = math.sqrt(dx * dx + z * z)
+				if dist > 0.01 then
+					vx += (chaseSpeed * dx / dist - vx) * 0.79
+					vz += (-chaseSpeed * z / dist - vz) * 0.79
+				end
+			end
+			x, z = x + vx * 0.1, z + vz * 0.1
 		end
 	end
-	if #hazards == 0 then
+	-- Gate contact uses squadX, not the slower formation center. Test the entire
+	-- crossing window, including gates that are already behind the front row.
+	local crossings = {}
+	local gatePadding = 0.5 * SCALE
+	local window = gatePadding + 1.1
+	for _, g in ipairs(runner.gates or {}) do
+		if
+			g.visibleInWorld == false
+			or not finite(g.z)
+			or not finite(g.x)
+			or not finite(g.value)
+			or not isNegativeGate(g, g.value)
+		then
+			continue
+		end
+		local dz = g.z - sq.front
+		if dz < -window or dz > chaseSpeed + window then
+			continue
+		end
+		local enter = math.max(0, (dz - window) / chaseSpeed - 0.04)
+		local leave = math.max(0, (dz + window) / chaseSpeed + 0.04)
+		table.insert(crossings, {
+			x = g.x,
+			radius = gateHalfW(g) + gatePadding + 0.15,
+			first = 1 - math.exp(-18 * enter),
+			last = 1 - math.exp(-18 * leave),
+			loss = math.max(1, -gateGain(g, g.value, sq)),
+		})
+	end
+	if #hazards == 0 and #crossings == 0 then
 		return nil
+	end
+	local function redCost(x)
+		local loss = 0
+		for _, g in ipairs(crossings) do
+			local a = sq.squadX + (x - sq.squadX) * g.first
+			local b = sq.squadX + (x - sq.squadX) * g.last
+			if math.min(a, b) <= g.x + g.radius and math.max(a, b) >= g.x - g.radius then
+				loss += g.loss
+			end
+		end
+		return loss
 	end
 	local function risk(x)
 		local worst, total, near = 0, 0, false
@@ -3621,7 +3759,8 @@ local function avoidAttacks(sq, desired, limit)
 		return worst + total * 0.1, near
 	end
 	local riskNow, near = risk(desired)
-	if riskNow == 0 then
+	local red = redCost(desired) > 0
+	if riskNow == 0 and not red then
 		return nil
 	end
 	local best, score = nil, math.huge
@@ -3629,7 +3768,7 @@ local function avoidAttacks(sq, desired, limit)
 	for i = 0, steps do
 		local x = limit * (2 * i / steps - 1)
 		local danger = risk(x)
-		local cost = danger * 100 + math.abs(x - desired) + 0.6 * math.abs(x - center)
+		local cost = danger * 100 + redCost(x) * 1000 + math.abs(x - desired) + 0.6 * math.abs(x - center)
 		if
 			minClearance(x, sq.blockers, sq.halfW) < CONST.SAFE_CLEARANCE
 			or minRedClearance(x, sq.reds, 0.5 * SCALE) < CONST.SAFE_CLEARANCE
@@ -3643,7 +3782,7 @@ local function avoidAttacks(sq, desired, limit)
 			best, score = x, cost
 		end
 	end
-	return best, near
+	return best, near, red
 end
 
 local function steer(now)
@@ -3722,11 +3861,15 @@ local function steer(now)
 		return
 	end
 	x = math.clamp(x, -runner.maxRangeStuds, runner.maxRangeStuds)
-	local dodge, near = avoidAttacks(sq, x, runner.maxRangeStuds)
+	local dodge, near, red = avoidAttacks(sq, x, runner.maxRangeStuds)
 	C.dodgeX = dodge
 	if dodge then
 		x, z, badge = dodge, sq.front + 3, "DODGE"
-		reason = string.format("Dodging %s • lane %+.1f", near and "nearby enemies" or "boss attack", x)
+		reason = string.format(
+			"Dodging %s • lane %+.1f",
+			near and "nearby enemies" or (red and "red gate" or "boss attack"),
+			x
+		)
 	end
 	C.aim = x
 	runner.targetX = C.aim
@@ -3774,6 +3917,9 @@ local function refresh(now, phase)
 	local w = WEAPONS[getBaseWeaponTier()]
 	local fr, dm = getProfileLevels()
 	levelLabel.Text = runner and ("L" .. tostring(runner.levelNum or "?") .. " / " .. tostring(phase)) or "No runner"
+	if config.autoplay and phase == "ready" and p and finite(p.damageLevel) and finite(p.fireRateLevel) then
+		levelLabel.Text ..= string.format("   DMG %d   FR %d", p.damageLevel, p.fireRateLevel)
+	end
 	statSoldiers.Text = finite(count) and tostring(count) or "--"
 	statDps.Text = finite(count) and formatCompact(count * computeSoldierDps(w.fireRate, w.damage, fr, dm)) or "--"
 	if tunerPage.Visible then
