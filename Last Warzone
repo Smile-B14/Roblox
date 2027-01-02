@@ -1,7 +1,7 @@
 -- LastWarzone.client.luau  |  Last Warzone | Smile B
 -- StarterPlayer > StarterPlayerScripts
 -- Requires a working GameClient, RunnerEngine, HUD and server in the same experience.
--- RightShift toggles the panel. Weapon tuning is local; GameClient owns all server rewards/results.
+-- RightShift toggles the panel. Stats follow the game profile and the current formation.
 local TITLE = "Last Warzone | Smile B"
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -21,10 +21,6 @@ local SCALE = GameConfig.SCALE or 3
 
 -- RunnerEngine limits volleys to one per step and at least 30 ms apart.
 local MIN_INTERVAL = 0.03
-local MAX_RATE = 5 * math.ceil((1 + (GameConfig.INTERVAL_JITTER_PCT or 0.167)) / (5 * MIN_INTERVAL))
-local MAX_DAMAGE = 1e9
-local HIGH_DAMAGE = 1e6
-
 local function finite(v)
 	return type(v) == "number" and v == v and math.abs(v) < math.huge
 end
@@ -54,14 +50,15 @@ if workspace.CurrentCamera then
 	end
 end
 
-local DEFAULTS = reg.defaults
-for i, w in ipairs(WEAPONS) do
-	if not DEFAULTS[i] then
-		DEFAULTS[i] = { fireRate = w.fireRate, damage = w.damage }
-	elseif not table.isfrozen(w) then
-		-- An earlier copy may have applied its preset to every tier in this session.
-		w.fireRate, w.damage = DEFAULTS[i].fireRate, DEFAULTS[i].damage
+-- Migrate an older MAX session once. Subsequent game changes belong to the game.
+if not reg.naturalProgression then
+	for i, w in ipairs(WEAPONS) do
+		local original = reg.defaults and reg.defaults[i]
+		if original and finite(original.damage) and finite(original.fireRate) and not table.isfrozen(w) then
+			w.fireRate, w.damage = original.fireRate, original.damage
+		end
 	end
+	reg.naturalProgression = true
 end
 
 local connections = {}
@@ -81,7 +78,7 @@ end
 local config = {
 	autoplay = true,
 	autoChest = true,
-	autoDeleteEnemies = false,
+
 	fpsBoost = true,
 	hackerView = true,
 	render3dOff = false,
@@ -97,7 +94,8 @@ local config = {
 
 local CONST = {
 	DEFAULT_FWD_SPEED = (GameConfig.MOVER_SPEED or 4) * SCALE,
-	DEFAULT_LAT_SPEED = 24,
+	-- RunnerEngine adds 28 * stepSeconds to targetX for a held A or D.
+	DEFAULT_LAT_SPEED = 28,
 	DEFAULT_HALF_W = 1.5,
 	DEFAULT_HALF_Z = 1.0,
 	DEFAULT_GATE_HALF_W = 4.0,
@@ -209,20 +207,6 @@ local function getBaseWeaponTier()
 	return UpgradeMath.GetWeaponTierFromUpgrades(fr, dm, runner and runner.bonusWeaponTier or 0)
 end
 
-local function shortStat(v, limit)
-	if v >= limit then
-		return "MAX"
-	end
-	if v >= 1e6 then
-		return string.format("%.3gM", v / 1e6)
-	end
-	if v >= 1e3 then
-		return string.format("%.3gK", v / 1e3)
-	end
-	return string.format("%g", v)
-end
-
-----------------------------------------------------------------------------
 -- UI FACTORIES
 ----------------------------------------------------------------------------
 local function create(cls, props, parent)
@@ -667,7 +651,6 @@ local function makeSlider(parent, yPos, labelText, minVal, maxVal, step, initial
 		ZIndex = 5,
 	}, holder)
 
-	local logScale = maxVal == MAX_DAMAGE
 	local value = math.clamp(initial, minVal, maxVal)
 	local fmt = formatFn
 		or function(v)
@@ -676,9 +659,6 @@ local function makeSlider(parent, yPos, labelText, minVal, maxVal, step, initial
 
 	local function refresh()
 		local alpha = math.clamp((value - minVal) / math.max(maxVal - minVal, 1e-6), 0, 1)
-		if logScale then
-			alpha = math.log(1 + value) / math.log(1 + maxVal)
-		end
 		fill.Size = UDim2.fromScale(alpha, 1)
 		knob.Position = UDim2.fromScale(alpha, 0.5)
 		valLbl.Text = fmt(value)
@@ -700,15 +680,8 @@ local function makeSlider(parent, yPos, labelText, minVal, maxVal, step, initial
 	local activeInput = nil
 	local function setFromX(x)
 		local rel = math.clamp((x - trackFrame.AbsolutePosition.X) / math.max(trackFrame.AbsoluteSize.X, 1), 0, 1)
-		if logScale then
-			local raw = math.exp(rel * math.log(1 + maxVal)) - 1
-			local quantum = math.max(step, 10 ^ (math.floor(math.log10(math.max(1, raw))) - 2))
-			setVal(rel >= 0.997 and maxVal or math.round(raw / quantum) * quantum, true)
-		else
-			setVal(minVal + (maxVal - minVal) * rel, true)
-		end
+		setVal(minVal + (maxVal - minVal) * rel, true)
 	end
-
 	trackConn(hitArea.InputBegan:Connect(function(input)
 		if
 			input.UserInputType == Enum.UserInputType.MouseButton1
@@ -738,18 +711,11 @@ local function makeSlider(parent, yPos, labelText, minVal, maxVal, step, initial
 		end
 	end))
 	trackConn(minusBtn.Activated:Connect(function()
-		setVal(
-			value - (logScale and math.max(step, 10 ^ (math.ceil(math.log10(math.max(value, 1))) - 3)) or step),
-			true
-		)
+		setVal(value - step, true)
 	end))
 	trackConn(plusBtn.Activated:Connect(function()
-		setVal(
-			value + (logScale and math.max(step, 10 ^ (math.floor(math.log10(math.max(value, 1))) - 2)) or step),
-			true
-		)
+		setVal(value + step, true)
 	end))
-
 	refresh()
 	return {
 		set = function(v, fire)
@@ -762,7 +728,7 @@ local function makeSlider(parent, yPos, labelText, minVal, maxVal, step, initial
 end
 
 -- Tabs
-local TAB_NAMES = { "Bot", "Tuner", "Config" }
+local TAB_NAMES = { "Bot", "Stats", "Config" }
 local tabButtons, tabPages = {}, {}
 
 local function selectTab(idx)
@@ -848,13 +814,13 @@ local statusReason = create("TextLabel", {
 	TextYAlignment = Enum.TextYAlignment.Top,
 }, heroCard)
 
-local function statTile(xScale, xOff, yPos, title)
+local function statTile(xScale, xOff, yPos, title, page)
 	local tile = create("Frame", {
 		Size = UDim2.new(0.5, -3, 0, 36),
 		Position = UDim2.new(xScale, xOff, 0, yPos),
 		BackgroundColor3 = THEME.card,
 		BorderSizePixel = 0,
-	}, botPage)
+	}, page or botPage)
 	round(tile, 8)
 	stroke(tile, THEME.border, 1, 0.5)
 	create("TextLabel", {
@@ -888,215 +854,26 @@ local statRuns = statTile(0.5, 3, 118, "Runs / Speed")
 sectionLabel(botPage, "Automation & Farm", 160)
 
 ----------------------------------------------------------------------------
--- TUNER TAB
-----------------------------------------------------------------------------
-local tunerPage = tabPages.Tuner
-
-local dpsCard = create("Frame", {
-	Size = UDim2.new(1, 0, 0, 50),
-	BackgroundColor3 = THEME.card,
-	BorderSizePixel = 0,
-}, tunerPage)
-round(dpsCard, 10)
-stroke(dpsCard, THEME.border, 1, 0.35)
-
-local dpsCurTitle = create("TextLabel", {
-	Size = UDim2.new(0.5, -10, 0, 14),
-	Position = UDim2.fromOffset(10, 8),
-	BackgroundTransparency = 1,
-	Text = "CURRENT DPS / UNIT",
-	TextColor3 = THEME.muted,
-	Font = Enum.Font.GothamBold,
-	TextSize = 9,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, dpsCard)
-local dpsCurVal = create("TextLabel", {
-	Size = UDim2.new(0.5, -10, 0, 20),
-	Position = UDim2.fromOffset(10, 23),
-	BackgroundTransparency = 1,
-	Text = "-",
-	TextColor3 = THEME.text,
-	Font = Enum.Font.Code,
-	TextSize = 14,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, dpsCard)
-create("TextLabel", {
-	Size = UDim2.new(0.5, -10, 0, 14),
-	Position = UDim2.new(0.5, 0, 0, 8),
-	BackgroundTransparency = 1,
-	Text = "SLIDER PREVIEW",
-	TextColor3 = THEME.muted,
-	Font = Enum.Font.GothamBold,
-	TextSize = 9,
-	TextXAlignment = Enum.TextXAlignment.Right,
-}, dpsCard)
-local dpsPrevVal = create("TextLabel", {
-	Size = UDim2.new(0.5, -10, 0, 20),
-	Position = UDim2.new(0.5, 0, 0, 23),
-	BackgroundTransparency = 1,
-	Text = "-",
-	TextColor3 = THEME.accent,
-	Font = Enum.Font.Code,
-	TextSize = 14,
-	TextXAlignment = Enum.TextXAlignment.Right,
-}, dpsCard)
-
-sectionLabel(tunerPage, "Weapon Stats", 58)
-
-local selectedTier = "All"
-local fireRateSlider, damageSlider, updateDpsPreview, applyBtn, resetBtn
-
-fireRateSlider = makeSlider(tunerPage, 76, "Fire Rate", 0, MAX_RATE, 0.5, WEAPONS[1].fireRate, function(v)
-	return shortStat(v, MAX_RATE)
-end, function()
-	if updateDpsPreview then
-		updateDpsPreview()
+-- Read live upgrades and formation data without modifying weapon tables.
+local statsPage = tabPages.Stats
+local stats = {}
+do
+	local function pair(y, labelA, labelB)
+		stats[labelA] = statTile(0, 0, y, labelA, statsPage)
+		stats[labelB] = statTile(0.5, 3, y, labelB, statsPage)
 	end
-end)
-damageSlider = makeSlider(tunerPage, 128, "Damage", 0, MAX_DAMAGE, 0.5, WEAPONS[1].damage, function(v)
-	return shortStat(v, MAX_DAMAGE)
-end, function()
-	if updateDpsPreview then
-		updateDpsPreview()
-	end
-end)
-
-sectionLabel(tunerPage, "Target Tier", 182)
-
-local chipsScroll = create("ScrollingFrame", {
-	Size = UDim2.new(1, 0, 0, 32),
-	Position = UDim2.fromOffset(0, 200),
-	BackgroundTransparency = 1,
-	BorderSizePixel = 0,
-	ScrollBarThickness = 0,
-	ScrollingDirection = Enum.ScrollingDirection.X,
-	AutomaticCanvasSize = Enum.AutomaticSize.X,
-	CanvasSize = UDim2.fromOffset(0, 0),
-}, tunerPage)
-create("UIListLayout", {
-	FillDirection = Enum.FillDirection.Horizontal,
-	HorizontalAlignment = #WEAPONS <= 8 and Enum.HorizontalAlignment.Center or Enum.HorizontalAlignment.Left,
-	VerticalAlignment = Enum.VerticalAlignment.Center,
-	Padding = UDim.new(0, 5),
-}, chipsScroll)
-
-local chipButtons = {}
-local function updateTunerButtonsText()
-	if selectedTier == "All" then
-		applyBtn.Text = "Apply to All Tiers"
-		resetBtn.Text = "Reset All"
-	else
-		applyBtn.Text = "Apply to Tier " .. selectedTier
-		resetBtn.Text = "Reset T" .. selectedTier
-	end
+	sectionLabel(statsPage, "Weapon", 0)
+	pair(20, "Weapon tier", "DPS per soldier")
+	pair(62, "Damage per shot", "Shots per second")
+	pair(104, "Shot range", "Projectile speed")
+	sectionLabel(statsPage, "Formation", 150)
+	pair(172, "Soldiers", "Formation width")
+	pair(214, "Lane limits", "Depth")
+	sectionLabel(statsPage, "Coin upgrades", 260)
+	pair(280, "Damage", "Fire Rate")
+	pair(322, "Coins", "Gem balance")
 end
 
-updateDpsPreview = function()
-	local frLv, dmgLv = getProfileLevels()
-	local tier = tonumber(selectedTier) or getBaseWeaponTier()
-	local w = WEAPONS[tier] or WEAPONS[1]
-	local cur = computeSoldierDps(w and w.fireRate or 0, w and w.damage or 0, frLv, dmgLv)
-	local prv = computeSoldierDps(fireRateSlider.get(), damageSlider.get(), frLv, dmgLv)
-	dpsCurTitle.Text = string.format("T%d CURRENT / UNIT", tier)
-	dpsCurVal.Text = formatCompact(cur)
-	dpsPrevVal.Text = formatCompact(prv)
-	dpsPrevVal.TextColor3 = prv > cur + 0.05 and THEME.good or (prv < cur - 0.05 and THEME.bad or THEME.accent)
-end
-
-local function paintChips()
-	for c, st in pairs(chipButtons) do
-		local on = (c.Text == selectedTier)
-		c.BackgroundColor3 = on and THEME.accentDark or THEME.card
-		c.TextColor3 = on and THEME.white or THEME.subtext
-		st.Transparency = on and 1 or 0.25
-	end
-end
-
-local function makeChip(text, width)
-	local c = create("TextButton", {
-		Size = UDim2.fromOffset(width, 28),
-		BackgroundColor3 = THEME.card,
-		Text = text,
-		TextSize = 11,
-		Font = Enum.Font.GothamBold,
-		TextColor3 = THEME.subtext,
-		BorderSizePixel = 0,
-	}, chipsScroll)
-	round(c, 7)
-	chipButtons[c] = stroke(c, THEME.border, 1, 0.25)
-	bindHover(c, THEME.card, THEME.cardHover, function()
-		return c.Text == selectedTier
-	end)
-	trackConn(c.Activated:Connect(function()
-		selectedTier = text
-		paintChips()
-		local idx = tonumber(text) or getBaseWeaponTier()
-		if WEAPONS[idx] then
-			fireRateSlider.set(WEAPONS[idx].fireRate or 0, false)
-			damageSlider.set(WEAPONS[idx].damage or 0, false)
-		end
-		updateTunerButtonsText()
-		updateDpsPreview()
-	end))
-end
-makeChip("All", 36)
-for i = 1, #WEAPONS do
-	makeChip(tostring(i), 29)
-end
-paintChips()
-
-applyBtn = create("TextButton", {
-	Size = UDim2.new(1, 0, 0, 36),
-	Position = UDim2.fromOffset(0, 242),
-	BackgroundColor3 = THEME.accent,
-	Text = "Apply to All Tiers",
-	TextColor3 = THEME.white,
-	Font = Enum.Font.GothamBold,
-	TextSize = 13,
-	BorderSizePixel = 0,
-}, tunerPage)
-round(applyBtn, 9)
-bindHover(applyBtn, THEME.accent, THEME.accentHover)
-
-local presetsRow = create("Frame", {
-	Size = UDim2.new(1, 0, 0, 30),
-	Position = UDim2.fromOffset(0, 286),
-	BackgroundTransparency = 1,
-}, tunerPage)
-create("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6) }, presetsRow)
-
-local function presetBtn(text)
-	local b = create("TextButton", {
-		Size = UDim2.new(1 / 3, -4, 1, 0),
-		BackgroundColor3 = THEME.card,
-		Text = text,
-		TextColor3 = THEME.text,
-		Font = Enum.Font.GothamMedium,
-		TextSize = 11,
-		BorderSizePixel = 0,
-	}, presetsRow)
-	round(b, 8)
-	stroke(b, THEME.border, 1, 0.35)
-	bindHover(b, THEME.card, THEME.cardHover)
-	return b
-end
-local maxBtn = presetBtn("MAX")
-local highBtn = presetBtn("High (1M)")
-resetBtn = presetBtn("Reset All")
-
-local tunerNote = create("TextLabel", {
-	Size = UDim2.new(1, 0, 0, 24),
-	Position = UDim2.fromOffset(0, 322),
-	BackgroundTransparency = 1,
-	Text = "Normal weapons by default. Presets apply immediately.",
-	TextColor3 = THEME.muted,
-	Font = Enum.Font.Gotham,
-	TextSize = 10,
-	TextWrapped = true,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, tunerPage)
-
-----------------------------------------------------------------------------
 -- CONFIG TAB
 ----------------------------------------------------------------------------
 local configPage = tabPages.Config
@@ -1455,58 +1232,6 @@ local function setRender3dOff(off)
 	return false
 end
 
-local function clearEnemiesAndMiniBosses()
-	if
-		not config.autoplay
-		or not config.autoDeleteEnemies
-		or not runner
-		or runner.phase ~= "running"
-		or runner.modalOpen
-		or runner.preparing
-		or runner.paused
-		or runner.finalBossDown
-		or runner.lobbyVisible
-		or (runner.soldierCount or 0) <= 0
-	then
-		return
-	end
-	if type(runner.enemies) == "table" and #runner.enemies > 0 then
-		for i = #runner.enemies, 1, -1 do
-			local e = runner.enemies[i]
-			if type(e) ~= "table" or e.alive == false or e.endGame or table.isfrozen(e) then
-				continue
-			end
-			if e.anim and type(runner._parkEnemy) == "function" then
-				runner:_parkEnemy(e)
-			elseif e.anim and e.anim.model then
-				continue
-			end
-			e.hp, e.alive, e.dead = 0, false, true
-			table.remove(runner.enemies, i)
-		end
-	end
-	-- Remove mid-run mini-bosses; keep final boss (endGame == true) so wins finish.
-	if type(runner.bosses) == "table" and #runner.bosses > 0 then
-		for i = #runner.bosses, 1, -1 do
-			local b = runner.bosses[i]
-			if type(b) == "table" and not b.endGame and b.alive ~= false and not table.isfrozen(b) then
-				if type(runner._damageBoss) == "function" and finite(b.hp) and b.hp > 0 then
-					runner:_damageBoss(b, b.hp)
-					continue
-				end
-				if b.anim and b.anim.model then
-					continue
-				end
-				b.hp = 0
-				b.alive = false
-				b.dead = true
-				table.remove(runner.bosses, i)
-			end
-		end
-	end
-end
-
-----------------------------------------------------------------------------
 -- The overlay is mounted after the planner, in the same ScreenGui.
 local hv = { fps = 60, lastTick = os.clock() }
 local function hideHackerView()
@@ -1515,98 +1240,6 @@ local function hideHackerView()
 		controller.view.Visible = false
 	end
 end
--- TUNER ACTIONS
-----------------------------------------------------------------------------
-local function targetTierIndices()
-	if selectedTier == "All" then
-		local out = {}
-		for i = 1, #WEAPONS do
-			out[i] = i
-		end
-		return out
-	end
-	local idx = tonumber(selectedTier)
-	return (idx and WEAPONS[idx]) and { idx } or {}
-end
-
-local function applyWeapons(fr, dmg)
-	local indices = targetTierIndices()
-	if #indices == 0 then
-		return false
-	end
-	for _, i in ipairs(indices) do
-		if table.isfrozen(WEAPONS[i]) then
-			report("frozen", "Weapon settings are read-only")
-			return false
-		end
-	end
-	for _, i in ipairs(indices) do
-		WEAPONS[i].fireRate = fr
-		WEAPONS[i].damage = dmg
-	end
-	updateDpsPreview()
-	return true
-end
-
-local function note(text, col)
-	tunerNote.Text = text
-	tunerNote.TextColor3 = col or THEME.good
-end
-
-local function scopeLabel()
-	return selectedTier == "All" and "all tiers" or ("tier " .. selectedTier)
-end
-
-trackConn(applyBtn.Activated:Connect(function()
-	local fr, dmg = fireRateSlider.get(), damageSlider.get()
-	if applyWeapons(fr, dmg) then
-		local m = "Applied " .. shortStat(fr, MAX_RATE) .. " / " .. shortStat(dmg, MAX_DAMAGE) .. " to " .. scopeLabel()
-		note(m, THEME.good)
-		pushLog(m)
-	end
-end))
-
-local function preset(damage)
-	fireRateSlider.set(MAX_RATE, false)
-	damageSlider.set(damage, false)
-	if applyWeapons(MAX_RATE, damage) then
-		local msg = (damage == MAX_DAMAGE and "MAX" or "High") .. " applied to " .. scopeLabel()
-		note(msg, THEME.good)
-		pushLog(msg)
-	end
-end
-trackConn(maxBtn.Activated:Connect(function()
-	preset(MAX_DAMAGE)
-end))
-trackConn(highBtn.Activated:Connect(function()
-	preset(HIGH_DAMAGE)
-end))
-trackConn(resetBtn.Activated:Connect(function()
-	for _, i in ipairs(targetTierIndices()) do
-		if table.isfrozen(WEAPONS[i]) then
-			report("frozen", "Weapon settings are read-only")
-			return
-		end
-	end
-	for _, i in ipairs(targetTierIndices()) do
-		local def = DEFAULTS[i]
-		if def then
-			WEAPONS[i].fireRate = def.fireRate
-			WEAPONS[i].damage = def.damage
-		end
-	end
-	local showIdx = tonumber(selectedTier) or getBaseWeaponTier()
-	if DEFAULTS[showIdx] then
-		fireRateSlider.set(DEFAULTS[showIdx].fireRate, false)
-		damageSlider.set(DEFAULTS[showIdx].damage, false)
-	end
-	updateDpsPreview()
-	local m = "Reset " .. scopeLabel() .. " to defaults"
-	note(m, THEME.subtext)
-	pushLog(m)
-end))
-
-----------------------------------------------------------------------------
 -- BOT STATUS
 ----------------------------------------------------------------------------
 local function setBadge(code, reason)
@@ -1672,13 +1305,14 @@ end
 
 local function inspectSquad()
 	local x = runner.squadX
+	local formation = finite(runner.formationX) and runner.formationX or x
 	local xs = {}
 	local front, half = -math.huge, 0.5
 	local back, minX, maxX = math.huge, math.huge, -math.huge
 	for _, s in ipairs(runner.soldiers) do
 		if s.alive ~= false and not s.dead and typeof(s.curPos) == "Vector3" then
 			table.insert(xs, s.curPos.X)
-			half = math.max(half, math.abs(s.curPos.X - x))
+			half = math.max(half, math.abs(s.curPos.X - formation))
 			front = math.max(front, s.curPos.Z)
 			back = math.min(back, s.curPos.Z)
 			minX, maxX = math.min(minX, s.curPos.X), math.max(maxX, s.curPos.X)
@@ -1690,7 +1324,8 @@ local function inspectSquad()
 	if finite(runner.cachedMaxSlotZ) then
 		front = runner.cachedMaxSlotZ + 0.3 * SCALE
 	end
-	local w = WEAPONS[getBaseWeaponTier()]
+	local tier = getBaseWeaponTier()
+	local w = UpgradeMath.GetWeaponConfig and UpgradeMath.GetWeaponConfig(tier) or WEAPONS[tier]
 	local fr, dm = getProfileLevels()
 	local speed = (w.muzzleSpeed or 18) * SCALE
 	local focus = GameConfig.FOCUS_DISTANCE
@@ -1706,7 +1341,9 @@ local function inspectSquad()
 		maxX = maxX,
 		front = front,
 		count = #xs,
-		halfW = math.min(half, 5.5),
+		halfW = half,
+		tier = tier,
+		formation = formation,
 		xs = xs,
 		totalDps = n * shots * damage,
 		gateDps = n * shots * math.floor(damage * (w.gateHitMul or 1)),
@@ -1730,7 +1367,7 @@ local function updateMotion(sq, now)
 		end
 		local dx = math.abs(sq.squadX - track.lastSquadX)
 		if math.abs(runner.targetX - sq.squadX) > 0.6 and dx > 0.02 then
-			local vx = math.clamp(dx / dt, 8, 100)
+			local vx = math.clamp(dx / dt, 8, CONST.DEFAULT_LAT_SPEED)
 			track.latSpeed = track.latMeasured and track.latSpeed * 0.82 + vx * 0.18 or vx
 			track.latMeasured = true
 		end
@@ -2406,7 +2043,7 @@ local function interceptGem(sq, maxRange, blockers, redGates, bestGate)
 end
 
 local function decideSteering(sq, maxRange)
-	local front, look = sq.front, config.lookahead
+	local front, look = sq.front, math.max(config.lookahead, sq.range)
 	local vZ, vX = math.max(track.fwdSpeed, 1.5), math.max(track.latSpeed, 6)
 	if track.committedProp and (track.committedProp.alive == false or propFrontZ(track.committedProp) < front - 2) then
 		track.committedProp = nil
@@ -2809,6 +2446,7 @@ local function hideMarker()
 end
 
 local function resetMotion()
+	C.escape = nil
 	C.dodgeX = nil
 	track.collector = nil
 	clearDrag()
@@ -2854,6 +2492,43 @@ local function captureSafe(r)
 	end
 end
 
+-- Apply just one keyboard-sized increment for each engine substep. Never
+-- accumulate missed frames or add to keyboard, touch or gamepad movement.
+function C.drive(r, dt)
+	if
+		not alive
+		or reg.owner ~= C
+		or r ~= runner
+		or not config.autoplay
+		or not finite(dt)
+		or dt <= 0
+		or not C.sight
+		or C.sight.seq ~= r.loadSeq
+		or os.clock() - C.sight.at > 0.18
+		or r.phase ~= "running"
+		or r.modalOpen
+		or r.paused
+		or r.preparing
+		or r.lobbyVisible
+		or r.finalBossDown
+		or (r.soldierCount or 0) <= 0
+		or r.keysLeft
+		or r.keysRight
+		or r.dragPointer
+		or math.abs(r.inputDir or 0) > 0.05
+		or not finite(r.targetX)
+		or not finite(r.maxRangeStuds)
+	then
+		return
+	end
+	local step = CONST.DEFAULT_LAT_SPEED * math.min(dt, 0.05)
+	C.physicsDt = math.clamp(dt, 1 / 144, 0.05)
+	local plan = C.sight.plan
+	local lane = if plan and os.clock() + dt * 0.25 >= plan.turn then plan.last else C.sight.x
+	local goal = math.clamp(lane, -r.maxRangeStuds, r.maxRangeStuds)
+	r.targetX += math.clamp(goal - r.targetX, -step, step)
+end
+
 local function install(engine, key)
 	local orig = engine[key]
 	if type(orig) ~= "function" then
@@ -2873,21 +2548,7 @@ local function install(engine, key)
 	elseif key == "_step" then
 		wrapper = function(self, ...)
 			captureSafe(self)
-			if
-				alive
-				and reg.owner == C
-				and self == runner
-				and config.autoplay
-				and config.autoDeleteEnemies
-				and self.phase == "running"
-			then
-				local ok, err = pcall(clearEnemiesAndMiniBosses)
-				if not ok then
-					C.cleanSwitch.set(false, true)
-					config.autoDeleteEnemies = false
-					report("clean", "Enemy cleanup paused: " .. tostring(err))
-				end
-			end
+			C.drive(self, (...))
 			return orig(self, ...)
 		end
 	else
@@ -2993,10 +2654,6 @@ end)
 C.buySwitch = makeToggle(botPage, 238, 27, "Max Damage + Fire Rate (coins only)", config.autoBuy, function(on)
 	config.autoBuy = on
 	pushLog(on and "Buying all affordable coin upgrades in lobby" or "Coin upgrades OFF")
-end)
-C.cleanSwitch = makeToggle(configPage, 230, 25, "Auto Delete Enemies + MiniBoss", config.autoDeleteEnemies, function(on)
-	config.autoDeleteEnemies = on
-	pushLog(on and "Auto Delete Enemies ON" or "Auto Delete Enemies OFF")
 end)
 makeToggle(botPage, 268, 27, "FPS Boost (Low Graphics)", config.fpsBoost, function(on)
 	setFpsBoost(on)
@@ -3524,6 +3181,364 @@ local function lobbyStep(now)
 	end
 end
 
+-- All forecasts run in seconds and use the same A/D acceleration and
+-- follower delay as the engine. Keep the actual slots until the last rank
+-- clears, even if the front of the squad is already beyond the prop.
+-- If one whole side is open, steer early and keep that side until even the
+-- trailing slots have passed. Re-evaluate the envelope when the squad grows.
+function C.openSide(sq, speed, limit, desired)
+	local lo, hi
+	for _, p in ipairs(runner.props or {}) do
+		if p.alive == false or p.visibleInWorld == false or not finite(p.z) or not finite(p.x) or (p.hp or 1) <= 0 then
+			continue
+		end
+		local extent = math.max(p.halfZ or CONST.DEFAULT_HALF_Z, p.wingR or 0) + 1.02
+		local distance = p.z - extent - sq.front - 0.96
+		if distance > speed * 1.7 or p.z + extent < sq.back + 0.96 then
+			continue
+		end
+		local tBreak, canBreak = estimatePropBreak(p, sq)
+		if canBreak and distance / speed > tBreak + (propHalfW(p) + sq.halfW) / CONST.DEFAULT_LAT_SPEED + 0.32 then
+			continue
+		end
+		local a,b=p.x-propHalfW(p),p.x+propHalfW(p)
+		if (p.wingSide or 0) ~= 0 and finite(p.wingR) and finite(p.wingOffX) then
+			local wingX = p.x + p.wingSide * p.wingOffX
+			a = math.min(a, wingX - p.wingR)
+			b = math.max(b, wingX + p.wingR)
+		end
+		-- Adjacent rows with overlapping footprints share an outside lane.
+		-- For separated props, let the per-slot forecast check the gap too.
+		if lo and (a > hi or b < lo) then
+			return nil
+		end
+		lo,hi=math.min(lo or a,a),math.max(hi or b,b)
+	end
+	if not lo then
+		return nil
+	end
+	local l = sq.minX - sq.formation
+	local r = sq.maxX - sq.formation
+	for _, s in ipairs(runner.soldiers) do
+		if s.localOffset and not s.dead and s.alive ~= false then
+			l = math.min(l, s.localOffset.X)
+			r = math.max(r, s.localOffset.X)
+		end
+	end
+	lo -= 1.02 + r
+	hi += 1.02 - l
+	local x = runner.targetX
+	-- A narrow gap can be safe once occupied. Don't cross a solid prop
+	-- just to obtain the preferred extra margin on its opposite side.
+	if math.min(sq.formation, sq.squadX, x)>hi and hi >= limit-0.2 then return limit end
+	if math.max(sq.formation, sq.squadX, x)<lo and lo <= -limit+0.2 then return -limit end
+	local useLeft = lo < limit and lo > -limit + 0.04
+	local useRight = hi > -limit and hi < limit - 0.04
+	if not useLeft and not useRight then
+		return nil
+	end
+	local left = useLeft and (not useRight or lo - x >= x - hi)
+	-- A short route into a narrow gap can take longer than the wide side.
+	-- The last soldier approaches the lane boundary exponentially.
+	if useLeft and useRight and math.min(limit + lo, limit - hi) < 0.65 then
+		local dt = 0.02
+		local ease = 1 - math.exp(-18 * dt)
+		local follow = 1 - math.exp(-dt / ((runner.lossReflowSlow or 0) > 0 and 0.2 or 0.12))
+		local function arrival(dir, boundary)
+			local key, body, tail = x * dir, sq.squadX * dir, sq.formation * dir
+			for frame = 0, 85 do
+				if tail > boundary + 0.10 and body >= tail and key >= body then
+					return frame
+				end
+				key = math.min(limit, key + CONST.DEFAULT_LAT_SPEED * dt)
+				body += (key - body) * ease
+				tail += (body - tail) * follow
+			end
+			return math.huge
+		end
+		left = arrival(-1, -lo) <= arrival(1, hi)
+	end
+	local edge = if left then math.max(-limit, lo - 0.4) else math.min(limit, hi + 0.4)
+	-- Keep the input moving until the actual outermost soldier clears.
+	if left then
+		if sq.formation > lo - 0.2 then
+			return -limit
+		end
+		return math.min(desired, edge)
+	end
+	if sq.formation < hi + 0.2 then
+		return limit
+	end
+	return math.max(desired, edge)
+end
+
+function C.propWindows(sq, speed, lag)
+	local windows = {}
+	local limit = 1.7
+	local center = sq.formation
+	for _, p in ipairs(runner.props or {}) do
+		if p.alive == false or p.visibleInWorld == false or not finite(p.z) or not finite(p.x) or (p.hp or 1) <= 0 then
+			continue
+		end
+		local side, wing = p.wingSide or 0, p.wingR or 0
+		local hz = (p.halfZ or CONST.DEFAULT_HALF_Z) + 1.02
+		local hw = propHalfW(p) + 1.02
+		local ext = math.max(hz, wing + 1.02)
+		if p.z + ext < sq.back + 0.96 or p.z - ext > sq.front + speed * limit + 1 then
+			continue
+		end
+		local eta = (p.z - ext - sq.front - 1) / speed
+		local tBreak, canBreak = estimatePropBreak(p, sq)
+		-- Give weapons time to work, but always reserve enough time to get out.
+		local escape = (hw + sq.halfW) / CONST.DEFAULT_LAT_SPEED + lag + 0.20
+		if canBreak and eta > escape + tBreak then
+			continue
+		end
+		for _, unit in ipairs(runner.soldiers) do
+			local pos = unit.curPos
+			if unit.dead or unit.alive == false or typeof(pos) ~= "Vector3" then
+				continue
+			end
+			local currentX = pos.X - center
+			local slot = unit.localOffset
+			local slotX = slot and slot.X or currentX
+			local slotZ = slot and slot.Z or pos.Z
+			local start = math.max(0, (p.z - ext - math.max(pos.Z, slotZ) - 0.96) / speed - 0.045)
+			local last = math.min(limit, (p.z + ext - math.min(pos.Z, slotZ) - 0.96) / speed + 0.045)
+			if last < start then
+				continue
+			end
+			for k = math.max(1, math.floor(start / 0.04)), math.ceil(last / 0.04) do
+				local time = k * 0.04
+				local alpha = math.exp(-math.max(0, time - (runner.lossReflowPause or 0)) / lag)
+				local offset = slotX + (currentX - slotX) * alpha
+				local z = slotZ + (pos.Z - slotZ) * alpha + 0.96
+				local dz = math.max(0, math.abs(p.z - time * speed - z) - speed * 0.025)
+				local function record(x, w)
+					local row = windows[k]
+					if not row then
+						row = {}
+						windows[k] = row
+					end
+					local lo, hi = x - offset - w, x - offset + w
+					for _, zone in ipairs(row) do
+						if lo <= zone.hi and hi >= zone.lo then
+							zone.lo = math.min(zone.lo, lo)
+							zone.hi = math.max(zone.hi, hi)
+							return
+						end
+					end
+					table.insert(row, { lo = lo, hi = hi })
+				end
+				if dz <= hz then
+					record(p.x, hw)
+				end
+				if side ~= 0 and wing > 0 and dz <= wing + 1.02 then
+					record(p.x + side * (p.wingOffX or 0), math.sqrt(math.max(0, (wing + 1.02) ^ 2 - dz ^ 2)))
+				end
+			end
+		end
+	end
+	return windows
+end
+
+function C.propRisk(windows, formation, initial)
+	local risk, duration = 0, 0
+	for k, zones in pairs(windows) do
+		local a, b = formation[k - 1] or initial, formation[k]
+		if not b then
+			continue
+		end
+		for _, zone in ipairs(zones) do
+			local depth = math.min(math.max(a, b) - zone.lo, zone.hi - math.min(a, b))
+			if depth >= -0.25 then
+				-- An actual overlap always costs more than clipping just the safety margin.
+				local hit = if depth >= -0.025 then 9000 else 25
+				if depth >= -0.025 then
+					duration += 1
+				end
+				risk = math.max(risk, (hit + math.max(depth, 0) * 650) / (1 + k * 0.02))
+			end
+		end
+	end
+	return risk + duration * 500
+end
+
+-- Compare short steering sequences against enemies that can turn toward us.
+-- Keep all positions local to the forecast and issue only a normal lane target.
+local function pursuitLane(sq, desired, limit, pack, center, left, right, back, front, speed, lag, hazards, crossings)
+	local now = os.clock()
+	local old = C.escape
+	local function target(plan)
+		return now < plan.turn and plan.first or plan.last
+	end
+	local nearest = pack[1]
+	local tight = false
+	for _, e in ipairs(pack) do
+		if e.pos.Z < front + 4.5 then
+			tight = true
+			break
+		end
+	end
+	if
+		old
+		and old.focus == nearest
+		and old.count == #pack
+		and old.gates == #crossings
+		and old.boss == (#hazards > 0)
+		and old.tight == tight
+		and not next(sq.windows)
+		and (#hazards == 0 or now < old.review - 0.04)
+		and now < old.review
+	then
+		return target(old)
+	end
+	local dt = if next(sq.windows) then 0.04 else math.clamp(C.physicsDt or 1 / 40, 1 / 60, 0.05)
+	local steps = math.ceil((if next(sq.windows) then 1.72 else 1.45) / dt)
+	local steering = 1 - math.exp(-18 * dt)
+	local follow = 1 - math.exp(-dt / lag)
+	local turnRate = 1 - math.exp(-15.8 * dt)
+	local path, formation = {}, {}
+	local best, bestCost = nil, math.huge
+	local function evaluate(first, last, turn)
+		local x, f, input = sq.squadX, center, runner.targetX
+		local penalty = 0
+		for i = 1, steps do
+			local goal = if i <= turn then first else last
+			input += math.clamp(goal - input, -CONST.DEFAULT_LAT_SPEED * dt, CONST.DEFAULT_LAT_SPEED * dt)
+			x += (input - x) * steering
+			f += (x - f) * follow
+			path[i], formation[i] = x, f
+		end
+		for _, gate in ipairs(crossings) do
+			local gap = math.huge
+			for i = math.max(1, math.ceil(gate.contact / dt)), math.min(steps, math.floor(gate.release / dt)) do
+				gap = math.min(gap, math.abs(path[i] - gate.x) - gate.bodyRadius)
+				if gap <= 0 then
+					penalty += 5000 * gate.loss
+					break
+				end
+			end
+			if gap > 0 and gap < 0.35 then
+				penalty += (0.35 - gap) * 48
+			end
+		end
+		local margin = math.huge
+		for _, strike in ipairs(hazards) do
+			local t = math.max(0, strike.time / dt)
+			local i = math.floor(t)
+			local a = formation[i] or center
+			local offset = a + (formation[i + 1] - a) * (t - i)
+			margin = math.min(margin, math.max(strike.rawLo - offset, offset - strike.rawHi))
+			if margin <= 0 then
+				penalty += 2200 + 800 * (1 - strike.time)
+				break
+			end
+		end
+		if margin > 0 and margin < 0.6 then
+			penalty += (0.6 - margin) * 24
+		end
+		penalty += C.propRisk(sq.windows, formation, center)
+		if penalty > bestCost then
+			return
+		end
+		local closest, earliest, losses, aimTime = 25, steps + 1, 0, 0
+		for _, e in ipairs(pack) do
+			local ex, ez = e.pos.X, e.pos.Z
+			local vx, vz = e.vel and e.vel.X or 0, e.vel and e.vel.Z or -speed
+			local passed = e.hasPassed
+			for i = 1, steps do
+				if ez < back - 2 then
+					break
+				end
+				if ez < -0.15 then
+					passed = true
+				end
+				local nx, nz = 0, -1
+				if not passed then
+					local dx = path[i] - ex
+					local dist = math.sqrt(dx * dx + ez * ez)
+					if dist > 0.01 then
+						local shift = math.abs(formation[i] - (formation[i - 1] or center))
+						local weight = 0.873
+							+ 0.127
+								* math.clamp(1 - ez / (3 * SCALE), 0, 1)
+								* math.clamp(1 - shift / (speed * dt), 0, 1)
+						nx = dx / dist * weight
+						nz = -1 + (1 - ez / dist) * weight
+						local len = math.max(0.001, math.sqrt(nx * nx + nz * nz))
+						nx /= len
+						nz /= len
+					end
+				end
+				vx += (nx * speed - vx) * turnRate
+				vz += (nz * speed - vz) * turnRate
+				ex += vx * dt
+				ez += vz * dt
+				local side = ex - formation[i]
+				local gapX = math.max(left - side, side - right, 0)
+				local gapZ = math.max(back + 0.96 - ez, ez - front - 0.96, 0)
+				if i * dt <= 0.32 and ez > front + 3.5 and gapX < 1.3 then
+					aimTime += 1
+				end
+				local dist2 = gapX * gapX + gapZ * gapZ
+				closest = math.min(closest, dist2)
+				if dist2 < 6.35 then
+					-- Prefer more time to shoot over an immediate collision.
+					earliest = math.min(earliest, i)
+					losses += 1
+					break
+				end
+			end
+			if penalty + (steps + 1 - earliest) * 25 > bestCost + 10 then
+				return
+			end
+		end
+		local cost = penalty
+			+ (steps + 1 - earliest) * 25
+			+ losses * 40
+			- math.min(aimTime, 8) * 0.85
+			+ math.abs(first - desired) * 0.3
+			+ math.abs(last - desired) * 0.09
+			- math.min(16, closest) * 0.45
+		if old and old.focus == nearest then
+			cost += math.abs(first - target(old)) * 0.55
+		end
+		if cost < bestCost then
+			bestCost = cost
+			best = { first = first, last = last, turn = now + turn * dt, clear = penalty < 20 }
+		end
+	end
+	if old and old.focus == nearest then
+		evaluate(target(old), old.last, math.max(0, math.floor((old.turn - now) / dt + 0.5)))
+	end
+	evaluate(desired, desired, 0)
+	for _, dir in ipairs({ -1, 1 }) do
+		local edge = dir * limit
+		evaluate(edge, edge, 0)
+		evaluate(edge * 0.55, edge * 0.55, 0)
+		for _, gate in ipairs(crossings) do
+			local boundary = math.clamp(gate.x + dir * (gate.radius + 0.45), -limit, limit)
+			evaluate(boundary, boundary, 0)
+		end
+		for _, seconds in
+			ipairs(if tight then { 0.08, 0.2, 0.36 } else { 0.08, 0.16, 0.24, 0.32, 0.40, 0.48, 0.56, 0.64, 0.76 })
+		do
+			local turn = math.max(1, math.floor(seconds / dt + 0.5))
+			evaluate(-edge, edge, turn)
+			evaluate(desired, edge, turn)
+			if #pack > 1 or #crossings > 0 then
+				evaluate(-edge * 0.5, edge, turn)
+			end
+		end
+	end
+	best.focus, best.count, best.gates, best.boss = nearest, #pack, #crossings, #hazards > 0
+	best.tight = tight
+	best.review = now + (tight and 0.05 or 0.085)
+	C.escape = best
+	return target(best)
+end
+
 -- Project the active attack onto the squad's depth, using the contact
 -- polygons delivered with the level. Leave the engine's hit state untouched.
 local function avoidAttacks(sq, desired, limit)
@@ -3531,27 +3546,17 @@ local function avoidAttacks(sq, desired, limit)
 	local center = finite(runner.formationX) and runner.formationX or sq.squadX
 	local left, right, back, front = 0, 0, math.huge, -math.huge
 	local data = C.contacts
-	local horizon = 0.55
+	local horizon = 1.05
 	local lag = (runner.lossReflowSlow or 0) > 0 and 0.2 or 0.12
 	local function add(lo, hi, dt)
 		if lo > hi then
 			return
 		end
-		-- The engine eases the squad target first, then each soldier follows it.
-		local t = math.max(0, dt - 0.025)
-		local follow = math.exp(-t / lag)
-		local drift = (follow - math.exp(-18 * t)) / (18 * lag - 1)
-		local gain = math.max(0, 1 - follow - drift)
-		local base = center * follow + sq.squadX * drift
-		if t < (runner.lossReflowPause or 0) then
-			gain = 1 - math.exp(-18 * t)
-			base = center - gain * sq.squadX
-		end
 		table.insert(hazards, {
 			lo = lo - right - 0.6,
 			hi = hi - left + 0.6,
-			base = base,
-			gain = gain,
+			rawLo = lo - right,
+			rawHi = hi - left,
 			time = dt,
 		})
 	end
@@ -3597,7 +3602,12 @@ local function avoidAttacks(sq, desired, limit)
 			add(b.pos.X + lo, b.pos.X + hi, dt)
 		end
 	end
-	if #(runner.bosses or {}) == 0 and #(runner.enemies or {}) == 0 and #(runner.gates or {}) == 0 then
+	if
+		#(runner.bosses or {}) == 0
+		and #(runner.enemies or {}) == 0
+		and #(runner.gates or {}) == 0
+		and #(runner.props or {}) == 0
+	then
 		return nil
 	end
 	for _, unit in ipairs(runner.soldiers) do
@@ -3659,7 +3669,9 @@ local function avoidAttacks(sq, desired, limit)
 	-- Enemy contact is measured 0.96 studs in front of each soldier. Also
 	-- check the route to the target so a dodge won't cut across a second pack.
 	local bossCount = #hazards
+	local pack = {}
 	local chaseSpeed = math.max(1, (runner.moveSpeedM or GameConfig.MOVER_SPEED or 4) * SCALE)
+	local hasNearby, otherThreat = false, false
 	for _, e in ipairs(runner.enemies or {}) do
 		if e.alive == false or (e.hp or 1) <= 0 then
 			continue
@@ -3669,6 +3681,12 @@ local function avoidAttacks(sq, desired, limit)
 			continue
 		end
 		local vel = e.vel
+		hasNearby = true
+		if e.isMover and typeof(e.pos) == "Vector3" and pos.Z < front + 13.95 and not e.hasPassed then
+			table.insert(pack, e)
+		elseif pos.Z < front + 12 then
+			otherThreat = true
+		end
 		local vx = vel and vel.X or 0
 		local vz = vel and vel.Z or -CONST.DEFAULT_FWD_SPEED
 		if math.abs(vz) < 0.05 and pos.Z > front + 3 then
@@ -3715,7 +3733,7 @@ local function avoidAttacks(sq, desired, limit)
 			continue
 		end
 		local dz = g.z - sq.front
-		if dz < -window or dz > chaseSpeed + window then
+		if dz < -window or dz > 1.5 * chaseSpeed + window then
 			continue
 		end
 		local enter = math.max(0, (dz - window) / chaseSpeed - 0.04)
@@ -3723,72 +3741,182 @@ local function avoidAttacks(sq, desired, limit)
 		table.insert(crossings, {
 			x = g.x,
 			radius = gateHalfW(g) + gatePadding + 0.15,
-			first = 1 - math.exp(-18 * enter),
-			last = 1 - math.exp(-18 * leave),
+			bodyRadius = gateHalfW(g) + gatePadding,
+			contact = math.max(0, (dz - window) / chaseSpeed),
+			release = math.max(0, (dz + window) / chaseSpeed),
+			enter = enter,
+			leave = leave,
+
 			loss = math.max(1, -gateGain(g, g.value, sq)),
 		})
 	end
-	if #hazards == 0 and #crossings == 0 then
-		return nil
+	if bossCount == 0 and not hasNearby and #crossings == 0 then
+		local clear = C.openSide(sq, chaseSpeed, limit, desired)
+		if clear then
+			C.escape = nil
+			if math.abs(clear - desired) < 0.001 then
+				return nil
+			end
+			return clear, false, false, true
+		end
 	end
-	local function redCost(x)
-		local loss = 0
+	sq.windows = C.propWindows(sq, chaseSpeed, lag)
+	-- For a single red gate, keep driving until the body clears it. A target
+	-- just outside the gate can leave the smoothed body inside it on contact.
+	if #crossings == 1 and #hazards == 0 and #pack == 0 and not next(sq.windows) then
+		local g = crossings[1]
+		local lo, hi = g.x - g.radius, g.x + g.radius
+		local useLeft = lo >= -limit and (hi > limit or runner.targetX < g.x)
+		if useLeft or hi <= limit then
+			local route
+			if useLeft then
+				route = if sq.squadX >= lo then -limit else math.min(desired, math.max(-limit, lo - 0.3))
+			else
+				route = if sq.squadX <= hi then limit else math.max(desired, math.min(limit, hi + 0.3))
+			end
+			if math.abs(route - desired) < 1e-4 then
+				return nil
+			end
+			return route, false, true, false
+		end
+	end
+	-- Compare both extreme inputs against the entire sweep. The near side
+	-- can be reachable at wind-up yet run out of space at the end of the hit.
+	if bossCount > 0 and #hazards == bossCount and #pack == 0 and #crossings == 0 and not next(sq.windows) then
+		local dt = C.physicsDt or 1 / 60
+		local ease, follow = 1 - math.exp(-18 * dt), 1 - math.exp(-dt / lag)
+		local function clearance(goal)
+			local f, x, key = center, sq.squadX, runner.targetX
+			local positions = { [0] = f }
+			for n = 1, math.ceil(horizon / dt) + 1 do
+				key += math.clamp(goal - key, -CONST.DEFAULT_LAT_SPEED * dt, CONST.DEFAULT_LAT_SPEED * dt)
+				x += (key - x) * ease
+				f += (x - f) * follow
+				positions[n] = f
+			end
+			local gap = math.huge
+			for _, h in ipairs(hazards) do
+				local t = math.clamp(h.time, 0, horizon) / dt
+				local n = math.floor(t)
+				local at = positions[n] + (positions[n + 1] - positions[n]) * (t - n)
+				gap = math.min(gap, math.max(h.rawLo - at, at - h.rawHi))
+			end
+			return gap
+		end
+		if clearance(desired) >= 0.6 then
+			return nil
+		end
+		local a, b = clearance(-limit), clearance(limit)
+		if math.max(a, b) >= -0.25 then
+			return (if a >= b then -limit else limit), false, false, false
+		end
+	end
+	-- Simulate the bounded key input instead of assuming an instant lane change.
+	local path, formation = {}, {}
+	local step = 0.04
+	local substeps = math.clamp(math.ceil(step / (C.physicsDt or 1 / 60)), 1, 6)
+	local dt = step / substeps
+	local inputStep = CONST.DEFAULT_LAT_SPEED * dt
+	local ease, follow = 1 - math.exp(-18 * dt), 1 - math.exp(-dt / lag)
+	local function checkPath(goal)
+		local x, f, input = sq.squadX, center, runner.targetX
+		for k = 1, 43 do
+			for _ = 1, substeps do
+				input += math.clamp(goal - input, -inputStep, inputStep)
+				local prev = x
+				x += (input - x) * ease
+				if k * step < (runner.lossReflowPause or 0) then
+					f += x - prev
+				else
+					f += (x - f) * follow
+				end
+			end
+			path[k], formation[k] = x, f
+		end
+		local propRisk = C.propRisk(sq.windows, formation, center)
+		local red = 0
 		for _, g in ipairs(crossings) do
-			local a = sq.squadX + (x - sq.squadX) * g.first
-			local b = sq.squadX + (x - sq.squadX) * g.last
+			local a = path[math.floor(g.enter / step)] or sq.squadX
+			local b = path[math.min(43, math.ceil(g.leave / step))] or a
 			if math.min(a, b) <= g.x + g.radius and math.max(a, b) >= g.x - g.radius then
-				loss += g.loss
+				red += g.loss
 			end
 		end
-		return loss
-	end
-	local function risk(x)
-		local worst, total, near = 0, 0, false
+		local worst, total, near, strike = 0, 0, false, false
 		for i, h in ipairs(hazards) do
-			local projected = h.base + h.gain * x
-			local depth = math.min(projected - h.lo, h.hi - projected)
+			local idx = math.max(1, math.ceil(h.time / step))
+			local a = formation[idx - 1] or center
+			local b = formation[idx]
+			local depth = math.min(math.max(a, b) - h.lo, h.hi - math.min(a, b))
 			if depth >= 0 then
 				local danger = (1 + depth) / (0.2 + h.time)
 				worst = math.max(worst, danger)
 				total += danger
 				if i > bossCount then
 					near = true
+				else
+					strike = true
 				end
 			end
 		end
-		return worst + total * 0.1, near
+		return propRisk + red * 6500 + (worst + total * 0.1) * 100 + (strike and 2000 or 0),
+			near,
+			red > 0,
+			propRisk > 0,
+			strike
 	end
-	local riskNow, near = risk(desired)
-	local red = redCost(desired) > 0
-	if riskNow == 0 and not red then
+	if #pack > 0 then
+		if #pack > 5 then
+			table.sort(pack, function(a, b)
+				return (a.pos.X - center) ^ 2 + a.pos.Z ^ 2 < (b.pos.X - center) ^ 2 + b.pos.Z ^ 2
+			end)
+			for i = #pack, 6, -1 do
+				pack[i] = nil
+			end
+		end
+		local strikes = {}
+		for i = 1, bossCount do
+			strikes[i] = hazards[i]
+		end
+		local lane =
+			pursuitLane(sq, desired, limit, pack, center, left, right, back, front, chaseSpeed, lag, strikes, crossings)
+		local _, near, red, prop, strike = checkPath(lane)
+		if
+			not (otherThreat and near)
+			and not prop
+			and (C.escape.clear or ((not red or crossings[1].enter > 0.4) and (not strike or strikes[1].time > 0.4)))
+		then
+			sq.plan = C.escape
+			if math.abs(lane - desired) > 0.01 then
+				return lane, true, false, false
+			end
+			return nil
+		end
+	end
+	C.escape = nil
+	if #hazards == 0 and #crossings == 0 and not next(sq.windows) then
+		return nil
+	end
+	local risk, near, red, prop = checkPath(desired)
+	if risk == 0 then
 		return nil
 	end
 	local best, score = nil, math.huge
 	local steps = math.ceil(2 * limit / 0.5)
 	for i = 0, steps do
 		local x = limit * (2 * i / steps - 1)
-		local danger = risk(x)
-		local cost = danger * 100 + redCost(x) * 1000 + math.abs(x - desired) + 0.6 * math.abs(x - center)
-		if
-			minClearance(x, sq.blockers, sq.halfW) < CONST.SAFE_CLEARANCE
-			or minRedClearance(x, sq.reds, 0.5 * SCALE) < CONST.SAFE_CLEARANCE
-		then
-			cost += 200
-		end
+		local cost = checkPath(x) + math.abs(x - desired) + 0.35 * math.abs(x - center)
 		if C.dodgeX then
-			cost += 0.5 * math.abs(x - C.dodgeX)
+			cost += 0.3 * math.abs(x - C.dodgeX)
 		end
 		if cost < score then
 			best, score = x, cost
 		end
 	end
-	return best, near, red
+	return best, near, red, prop
 end
 
 local function steer(now)
-	if not reg.hooks._step then
-		clearEnemiesAndMiniBosses()
-	end
 	if runner.finalBossDown then
 		hideMarker()
 		hideHackerView()
@@ -3861,18 +3989,17 @@ local function steer(now)
 		return
 	end
 	x = math.clamp(x, -runner.maxRangeStuds, runner.maxRangeStuds)
-	local dodge, near, red = avoidAttacks(sq, x, runner.maxRangeStuds)
+	local dodge, near, red, prop = avoidAttacks(sq, x, runner.maxRangeStuds)
 	C.dodgeX = dodge
 	if dodge then
 		x, z, badge = dodge, sq.front + 3, "DODGE"
 		reason = string.format(
 			"Dodging %s • lane %+.1f",
-			near and "nearby enemies" or (red and "red gate" or "boss attack"),
+			prop and "prop edges" or near and "nearby enemies" or (red and "red gate" or "boss attack"),
 			x
 		)
 	end
 	C.aim = x
-	runner.targetX = C.aim
 	setBadge(badge, reason)
 	if config.showMarker and markerPart then
 		markerPart.Color = BADGE_COLORS[badge] or THEME.accent
@@ -3880,6 +4007,8 @@ local function steer(now)
 		markerPart.Transparency = badge == "SCAN" and 1 or 0.25
 	end
 	C.sight = {
+		seq = runner.loadSeq,
+		plan = sq.plan,
 		x = C.aim,
 		z = z,
 		badge = badge,
@@ -3922,8 +4051,41 @@ local function refresh(now, phase)
 	end
 	statSoldiers.Text = finite(count) and tostring(count) or "--"
 	statDps.Text = finite(count) and formatCompact(count * computeSoldierDps(w.fireRate, w.damage, fr, dm)) or "--"
-	if tunerPage.Visible then
-		updateDpsPreview()
+	if statsPage.Visible then
+		local sq = runner and type(runner.soldiers) == "table" and finite(runner.squadX) and inspectSquad()
+		local function show(key, text)
+			stats[key].Text = text and tostring(text) or "--"
+		end
+		local function studs(v)
+			return finite(v) and string.format("%.1f st", v) or nil
+		end
+		show("Weapon tier", runner and getBaseWeaponTier())
+		show("DPS per soldier", runner and formatCompact(computeSoldierDps(w.fireRate, w.damage, fr, dm)))
+		show("Damage per shot", runner and formatCompact(w.damage * UpgradeMath.GetDamageMultiplier(dm)))
+		show("Shots per second", runner and string.format("%.2f", effectiveRate(w.fireRate, fr)))
+		show("Shot range", sq and studs(sq.range))
+		show("Projectile speed", sq and string.format("%.1f st/s", sq.muzzleSpeed))
+		show("Soldiers", count)
+		show("Formation width", sq and studs(sq.maxX - sq.minX))
+		show(
+			"Lane limits",
+			runner and finite(runner.maxRangeStuds) and string.format("±%.1f st", runner.maxRangeStuds)
+		)
+		show("Depth", sq and studs(sq.front - sq.back))
+		show("Coins", p and formatCompact(p.coins))
+		show("Gem balance", p and formatCompact(p.diamonds))
+		for _, key in ipairs({ "Damage", "Fire Rate" }) do
+			local id = key == "Damage" and "Damage" or "FireRate"
+			local lv = p and p[id == "Damage" and "damageLevel" or "fireRateLevel"]
+			local cap = GameConfig[id == "Damage" and "MAX_DAMAGE_LV" or "MAX_FIRE_RATE_LV"]
+			local card = runner and runner.pads and runner.pads.byId and runner.pads.byId[id]
+			local price = card
+					and finite(card.cost)
+					and phase == "ready"
+					and "  •  " .. formatCompact(card.cost) .. " coins"
+				or ""
+			show(key, finite(lv) and ("Lv " .. lv .. (finite(cap) and lv >= cap and "  MAX" or price)))
+		end
 	end
 end
 
@@ -3933,11 +4095,26 @@ local function heartbeat()
 	end
 	local now = os.clock()
 	local frameDt = now - hv.lastTick
+	if frameDt > 0 and frameDt <= 0.05 then
+		C.physicsDt = math.max(frameDt, 1 / 144)
+	end
 	hv.lastTick = now
 	if frameDt > 0 and frameDt < 1 then
 		hv.fps = hv.fps * 0.9 + (1 / frameDt) * 0.1
 	end
-	if now < (C.nextTick or 0) then
+	-- Never spend the first few frames of a boss wind-up following an old lane.
+	local windup
+	if config.autoplay and runner and runner.phase == "running" then
+		for _, b in ipairs(runner.bosses or {}) do
+			if b.isAttacking and b.alive ~= false and (b.skillElapsed or 0) <= 0.04 then
+				windup = b
+				break
+			end
+		end
+	end
+	local urgent = windup and (C.windup ~= windup or (windup.skillElapsed or 0) < (C.elapsed or 0))
+	C.windup, C.elapsed = windup, windup and windup.skillElapsed
+	if not urgent and now < (C.nextTick or 0) then
 		return
 	end
 	C.nextTick = now + (config.autoplay and 1 / 40 or 0.15)
@@ -4571,8 +4748,11 @@ if script and script.Destroying then
 		screenGui:Destroy()
 	end))
 end
-trackConn(RunService.Heartbeat:Connect(function()
+trackConn(RunService.Heartbeat:Connect(function(dt)
 	local ok, err = pcall(heartbeat)
+	if ok and runner and not reg.hooks._step then
+		ok, err = pcall(C.drive, runner, dt)
+	end
 	if not ok and alive then
 		clearDrag()
 		hideMarker()
@@ -4587,6 +4767,5 @@ end))
 if config.fpsBoost then
 	setFpsBoost(true)
 end
-updateDpsPreview()
 pushLog("Last Warzone | Smile B Ready. RightShift toggles panel.")
 task.spawn(connectEngine)
